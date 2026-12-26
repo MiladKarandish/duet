@@ -178,8 +178,9 @@ A single calm window, native GNOME look:
   - delay control (slider + numeric ms, fine ±5 ms steppers),
   - live status: `Connected · LDAC · 48 kHz · a2dp-sink` or warning pill
     (`Headset mode (HFP) — playback quality is reduced`, `Disconnected`).
-- **Sound check:** `Play test tone` (shared ticks through both headsets) and
-  `Lip-sync calibration…` (Phase 2 dialog).
+- **Sound check:** `Play test tone` (shared ticks through both headsets).
+  The `Lip-sync calibration…` dialog is planned for Phase 3; until then the
+  menu's **Sync Guide** explains the player-side offset.
 - **Quality tips:** contextual `AdwBanner`/toast for HFP, missing device,
   non-48 kHz rate, or shared-adapter mismatch.
 - **Menu:** About Duet, Preferences (open config folder / restore defaults),
@@ -199,6 +200,8 @@ The same binary exposes headless commands (great for scripts and debugging):
 
 ```
 duet                     # launch the GUI
+duet --demo              # GUI with two simulated headphones (no audio touched)
+duet start [--headless]  # GUI that starts immediately, or foreground daemon
 duet devices             # list outputs (codec/profile/rate/state)
 duet status              # what is playing where; listeners; delays; health
 duet start [--headless]  # start session (foreground daemon; Ctrl+C = clean stop)
@@ -215,19 +218,22 @@ duet tone                # play the sync test tone once
 src/
   main.rs            entry point: GUI by default, CLI subcommands otherwise
   lib.rs             re-exports
-  model.rs           Listener, Profile, AppConfig, DeviceInfo, Codec, warnings
-  config.rs          load/save, defaults, migrations
+  model.rs           Listener, Profile, AppConfig, DeviceInfo, quality warnings
+  config.rs          load/save (atomic), XDG paths
+  runtime.rs         session record for crash recovery and `duet stop`
+  demo.rs            two simulated headphones for `duet --demo`
   audio/
-    mod.rs           AudioBackend trait + command output types
-    parse.rs         pure parsers for pactl/pw-dump text (unit-tested)
-    pipewire.rs      real backend: pactl, pw-cli, pw-play, /proc, child processes
-    mock.rs          in-memory backend for engine tests
+    mod.rs           AudioBackend trait + shared types
+    parse.rs         pure parsers for pactl output (fixture-based tests)
+    pipewire.rs      real backend: pactl, pw-cli, pw-dump, pw-loopback, pw-play, /proc
+    mock.rs          in-memory backend for engine tests and demo mode
   engine.rs          session state machine: start/stop/reconcile/health
-  tone.rs            WAV generator (sync ticks, calibration click track)
-  ui/                GTK4/libadwaita front-end (window, listener cards, dialogs)
+  tone.rs            WAV generator (sync ticks)
+  worker.rs          engine worker thread; command channel + snapshot channel
+  ui/                GTK4/libadwaita front-end (window, listener cards, dialogs, CSS)
   cli.rs             CLI rendering + command handlers
-data/                .desktop, app icon, metainfo
-scripts/             install helper, dev smoke test
+data/                .desktop, app icon, AppStream metainfo
+scripts/             install.sh, smoke-test.sh
 ```
 
 Dependencies kept lean and deliberate: `serde`, `serde_json`, `clap`,
@@ -235,33 +241,52 @@ Dependencies kept lean and deliberate: `serde`, `serde_json`, `clap`,
 
 ---
 
-## 8. Roadmap
+## 8. Roadmap & status (as of 2026-12-26)
 
-### Phase 0 — Foundation (this commit)
+### Phase 0 — Foundation ✅
 - [x] Repo, design doc, license, workspace
-- [x] CI workflow (fmt, clippy, tests, build on Ubuntu with GTK dev packages)
+- [x] CI workflow (fmt, clippy -D warnings, tests, release build on Ubuntu with GTK dev packages)
 
-### Phase 1 — Engine + CLI (v0.1)
-- [ ] `model`, `config` (profiles, defaults, load/save)
-- [ ] `pactl`/`pw-dump` parsers with fixtures
-- [ ] `PipeWireBackend`: devices, streams, null sink, loopbacks, volumes, default sink, cleanup
-- [ ] `SessionEngine`: start/stop, per-listener reconcile, delay updates, health/reconnect
-- [ ] Test tone generator + `pw-play`
-- [ ] `doctor` diagnostics (tools, PipeWire/WirePlumber versions, HFP, rate, codec notes)
-- [ ] CLI: devices/status/start/stop/doctor
-- [ ] Real-hardware smoke test on Space One + Life Note 3i
+### Phase 1 — Engine + CLI ✅ (v0.1)
+- [x] `model`, `config` (profiles, sane defaults, atomic save, normalize)
+- [x] `pactl` parsers with realistic fixtures
+- [x] `PipeWireBackend`: devices/cards, streams, null mix sink via `pw-cli`,
+      loopbacks with `--delay`, per-stream volume/mute, default sink, adoption
+      and hand-back of playing streams, stale cleanup, owner-aware `duet stop`
+- [x] `SessionEngine`: start/stop, per-listener reconcile, delay updates,
+      health/reconnect, PipeWire-restart recovery, profile switching while live
+- [x] Auto-assign connected Bluetooth outputs on a fresh profile at first start
+- [x] Test tone generator + `pw-play`
+- [x] `doctor`, `devices`, `status`, `tone`, `start --headless`, `stop`
+- [x] Real-PipeWire smoke script (`scripts/smoke-test.sh`) — passing
 
-### Phase 2 — GUI (v0.1)
-- [ ] GTK4/libadwaita app window, listener cards, hero action, profiles
-- [ ] Worker-thread engine bridge + live updates
-- [ ] Quality badges, warnings, empty/disconnected states
-- [ ] Test tone button in UI; app icon & desktop entry
-- [ ] Screenshots + README
+### Phase 2 — GUI ✅ (v0.1)
+- [x] GTK4/libadwaita window: hero action, master volume, profile picker,
+      listener cards with device picker, quality pills, volume/mute, delay
+      slider + steppers, live status, notices/warnings
+- [x] Worker-thread engine bridge with adaptive polling (250 ms while
+      connecting, 1.5 s otherwise)
+- [x] Profile dialogs (new / rename / delete), Sync Guide, About, clean close
+- [x] Local value pending-guards + trailing-edge debouncers so sliders never
+      fight engine snapshots while dragging
+- [x] `--demo` mode with two simulated Soundcore headphones
+- [x] App icon, desktop entry, AppStream metainfo, `scripts/install.sh`
+- [x] GTK-rendered screenshots (`DUET_SCREENSHOT=<path>` dev hook) → `screenshots/`
+- [x] README with screenshots, Bluetooth notes and CLI reference
 
-### Phase 3 — Sync assistant (v0.2)
+**Verification note.** The full session graph, per-stream volumes, delay,
+default switch/restore, stream adoption, graceful stop, busy-owner stop, crash
+recovery and test-tone playback were exercised against real PipeWire 1.6.2 /
+WirePlumber 0.5.13 using the built-in analog output + HDMI output. Both
+Soundcore headphones were powered off during development, so live Bluetooth
+verification with them is the first thing to do on the next movie night;
+codec/profile detection is covered by parsers and `duet doctor`.
+
+### Phase 3 — Sync assistant (v0.2) — next
 - [ ] Lip-sync calibration dialog (flash & click, measured latency)
 - [ ] mpv launch helper / copyable `--audio-delay` command; VLC instructions
 - [ ] Per-profile lip-sync offset & optional auto-apply via mpv IPC
+- [ ] Optional drift "re-sync" action (restart loopbacks) exposed in the UI
 
 ### Phase 4 — Depth (v0.3+)
 - [ ] Per-listener parametric EQ (PipeWire filter-chain + LSP) and presets
@@ -269,8 +294,6 @@ Dependencies kept lean and deliberate: `serde`, `serde_json`, `clap`,
 - [ ] Global shortcuts, tray icon, systemd user service
 - [ ] Cross-PC "second listener over Wi-Fi" (Snapcast integration)
 - [ ] Voice effects for the mic (separate subsystem, later)
-
----
 
 ## 9. Testing & verification
 

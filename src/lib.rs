@@ -1,0 +1,24 @@
+//! Duet — movie nights for two on Linux, built on PipeWire.
+
+pub mod audio;
+pub mod cli;
+pub mod config;
+pub mod demo;
+pub mod engine;
+pub mod model;
+pub mod runtime;
+pub mod tone;
+pub mod worker;
+
+#[cfg(feature = "gui")]
+pub mod ui;
+
+#[cfg(not(feature = "gui"))]
+pub mod ui {
+    /// GUI stub for builds without the `gui` feature.
+    pub fn run(_auto_start: bool, _demo: bool) -> anyhow::Result<()> {
+        anyhow::bail!(
+            "this build of Duet has no GUI; use the command line (`duet status`, `duet start --headless`, `duet doctor`)"
+        )
+    }
+}

@@ -1,0 +1,32 @@
+[package]
+name = "duet"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+description = "Movie nights for two on Linux — shared PipeWire audio, separate volume, sync, GTK4 UI"
+license = "MIT"
+repository = "https://github.com/MiladKarandish/duet"
+readme = "README.md"
+keywords = ["pipewire", "audio", "bluetooth", "headphones", "gtk"]
+categories = ["multimedia::audio", "gui"]
+
+[features]
+default = ["gui"]
+gui = ["dep:gtk", "dep:libadwaita"]
+
+[dependencies]
+anyhow = "1"
+async-channel = "2"
+clap = { version = "4", features = ["derive"] }
+ctrlc = { version = "3.5", features = ["termination"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"], optional = true }
+libadwaita = { version = "0.9", features = ["v1_5"], optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

@@ -1,0 +1,380 @@
+//! Core data model shared by the engine, CLI and UI.
+
+use serde::{Deserialize, Serialize};
+
+/// Maximum delay we allow a listener path to add (milliseconds).
+pub const MAX_DELAY_MS: u32 = 600;
+
+/// What kind of output device this is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKind {
+    Bluetooth,
+    Wired,
+    Other,
+}
+
+/// A real output device as reported by PipeWire/PulseAudio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// PulseAudio/PipeWire sink name (`bluez_output.…`, `alsa_output.…`).
+    pub sink_name: String,
+    /// Human readable name shown in the UI.
+    pub description: String,
+    pub state: String,
+    pub kind: DeviceKind,
+    /// Active A2DP codec, if this is a Bluetooth sink (`ldac`, `sbc`, `aac`, …).
+    pub codec: Option<String>,
+    /// `api.bluez5.profile` reported on the sink (e.g. `a2dp-sink`).
+    pub profile: Option<String>,
+    /// Active profile of the card this sink belongs to (e.g. `a2dp-sink`,
+    /// `headset-head-unit`). Filled in when card information is available.
+    pub card_profile: Option<String>,
+    /// Sample rate of the sink in Hz.
+    pub rate_hz: u32,
+    /// Bluetooth address (if Bluetooth).
+    pub address: Option<String>,
+    /// Card name (e.g. `bluez_card.AA_BB_CC_DD_EE_01`).
+    pub card_name: Option<String>,
+    /// True when this sink is the current default output.
+    pub is_default: bool,
+}
+
+impl DeviceInfo {
+    pub fn is_bluetooth(&self) -> bool {
+        self.kind == DeviceKind::Bluetooth
+    }
+
+    /// True when the headset is running in HSP/HFP "phone call" mode, where
+    /// playback quality collapses to narrow-band speech.
+    pub fn is_headset_mode(&self) -> bool {
+        let profile_hfp = self
+            .profile
+            .as_deref()
+            .map(|p| p.starts_with("headset") || p == "hfp")
+            .unwrap_or(false);
+        let card_hfp = self
+            .card_profile
+            .as_deref()
+            .map(|p| p.starts_with("headset"))
+            .unwrap_or(false);
+        self.is_bluetooth() && (profile_hfp || card_hfp)
+    }
+
+    /// Short uppercase codec label (`LDAC`, `SBC`, `AAC`, …).
+    pub fn codec_label(&self) -> Option<String> {
+        self.codec.as_deref().map(codec_label)
+    }
+
+    /// One-line description of the audio path, e.g. `Bluetooth · LDAC · 48 kHz`.
+    pub fn path_summary(&self) -> String {
+        let mut parts = Vec::new();
+        match self.kind {
+            DeviceKind::Bluetooth => parts.push("Bluetooth".to_string()),
+            DeviceKind::Wired => parts.push("Wired".to_string()),
+            DeviceKind::Other => {}
+        }
+        if let Some(codec) = self.codec_label() {
+            parts.push(codec);
+        }
+        if let Some(rate) = rate_label(self.rate_hz) {
+            parts.push(rate);
+        }
+        parts.join(" · ")
+    }
+
+    /// Quality problems worth surfacing for this device.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.is_headset_mode() {
+            let mode = self
+                .card_profile
+                .as_deref()
+                .or(self.profile.as_deref())
+                .unwrap_or("headset mode");
+            out.push(format!(
+                "{} is in headset mode ({mode}) — playback sounds like a phone call. Reconnect it in A2DP / high-fidelity mode.",
+                self.description
+            ));
+        }
+        if self.rate_hz != 0 && self.rate_hz != 48_000 {
+            out.push(format!(
+                "{} runs at {} instead of 48 kHz; movie audio will be resampled.",
+                self.description,
+                rate_label(self.rate_hz).unwrap_or_else(|| format!("{} Hz", self.rate_hz))
+            ));
+        }
+        out
+    }
+}
+
+/// `48000` → `48 kHz`.
+pub fn rate_label(rate_hz: u32) -> Option<String> {
+    if rate_hz == 0 {
+        return None;
+    }
+    if rate_hz % 1000 == 0 {
+        Some(format!("{} kHz", rate_hz / 1000))
+    } else {
+        Some(format!("{:.1} kHz", rate_hz as f32 / 1000.0))
+    }
+}
+
+/// Nicely capitalized codec name (`sbc_xq` → `SBC-XQ`).
+pub fn codec_label(codec: &str) -> String {
+    match codec.to_ascii_lowercase().as_str() {
+        "ldac" => "LDAC".to_string(),
+        "sbc" => "SBC".to_string(),
+        "sbc_xq" | "sbc-xq" => "SBC-XQ".to_string(),
+        "aac" => "AAC".to_string(),
+        "aptx" => "aptX".to_string(),
+        "aptx_hd" | "aptx-hd" => "aptX HD".to_string(),
+        "aptx_ll" | "aptx-ll" => "aptX LL".to_string(),
+        "aptx_ll_duplex" => "aptX LL Duplex".to_string(),
+        "faststream" => "FastStream".to_string(),
+        "opus" => "Opus".to_string(),
+        "lc3" => "LC3".to_string(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
+/// One person listening to the movie.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listener {
+    /// Stable, short identifier (used in loopback names, e.g. `duet_a`).
+    pub id: String,
+    pub name: String,
+    /// Output sink name (PipeWire sink `node.name`), if assigned.
+    #[serde(default)]
+    pub device: Option<String>,
+    /// Software volume applied to this listener's stream, 0–100.
+    #[serde(default = "default_volume")]
+    pub volume: u8,
+    #[serde(default)]
+    pub muted: bool,
+    /// Extra delay added to this listener's path, in milliseconds.
+    #[serde(default)]
+    pub delay_ms: u32,
+}
+
+fn default_volume() -> u8 {
+    70
+}
+
+impl Listener {
+    pub fn new(id: &str, name: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            name: name.to_string(),
+            device: None,
+            volume: 70,
+            muted: false,
+            delay_ms: 0,
+        }
+    }
+
+    /// Name of the loopback stream that feeds this listener.
+    pub fn loopback_name(&self) -> String {
+        format!("duet_{}", self.id)
+    }
+
+    pub fn clamp_values(&mut self) {
+        self.volume = self.volume.min(100);
+        self.delay_ms = self.delay_ms.min(MAX_DELAY_MS);
+    }
+}
+
+/// A saved setup (devices, volumes, delays).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_listeners")]
+    pub listeners: Vec<Listener>,
+    /// Take over the system default output while the session runs.
+    #[serde(default = "default_true")]
+    pub use_as_default_sink: bool,
+    /// Volume of the shared mix sink (the "master" volume), 0–100.
+    #[serde(default = "default_master_volume")]
+    pub master_volume: u8,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_master_volume() -> u8 {
+    100
+}
+fn default_listeners() -> Vec<Listener> {
+    vec![
+        Listener::new("a", "Listener A"),
+        Listener::new("b", "Listener B"),
+    ]
+}
+
+impl Profile {
+    pub fn new(id: &str, name: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            name: name.to_string(),
+            listeners: default_listeners(),
+            use_as_default_sink: true,
+            master_volume: 100,
+        }
+    }
+
+    pub fn clamp_values(&mut self) {
+        self.master_volume = self.master_volume.min(100);
+        for listener in &mut self.listeners {
+            listener.clamp_values();
+        }
+    }
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self::new("movie-night", "Movie Night")
+    }
+}
+
+/// Everything persisted to `~/.config/duet/config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub version: u32,
+    pub active_profile: String,
+    pub profiles: Vec<Profile>,
+}
+
+pub const CONFIG_VERSION: u32 = 1;
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            active_profile: "movie-night".to_string(),
+            profiles: vec![Profile::default()],
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn active_profile(&self) -> &Profile {
+        self.profiles
+            .iter()
+            .find(|p| p.id == self.active_profile)
+            .or_else(|| self.profiles.first())
+            .expect("config always has at least one profile")
+    }
+
+    pub fn active_profile_mut(&mut self) -> &mut Profile {
+        let index = self
+            .profiles
+            .iter()
+            .position(|p| p.id == self.active_profile)
+            .unwrap_or(0);
+        self.active_profile = self.profiles[index].id.clone();
+        &mut self.profiles[index]
+    }
+
+    /// Bring a freshly loaded config into a sane state.
+    pub fn normalize(&mut self) {
+        if self.profiles.is_empty() {
+            *self = AppConfig::default();
+        }
+        if !self.profiles.iter().any(|p| p.id == self.active_profile) {
+            self.active_profile = self.profiles[0].id.clone();
+        }
+        for profile in &mut self.profiles {
+            profile.clamp_values();
+            // Listener ids must be unique and usable in a PipeWire node name.
+            let mut seen = Vec::new();
+            for (i, listener) in profile.listeners.iter_mut().enumerate() {
+                if listener.id.is_empty()
+                    || !listener
+                        .id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                    || seen.contains(&listener.id)
+                {
+                    listener.id = format!("l{}", i + 1);
+                }
+                seen.push(listener.id.clone());
+                if listener.name.trim().is_empty() {
+                    listener.name = format!("Listener {}", (b'A' + i as u8) as char);
+                }
+            }
+            if profile.listeners.is_empty() {
+                profile.listeners = default_listeners();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codec_labels() {
+        assert_eq!(codec_label("ldac"), "LDAC");
+        assert_eq!(codec_label("sbc_xq"), "SBC-XQ");
+        assert_eq!(codec_label("aptx_hd"), "aptX HD");
+        assert_eq!(codec_label("aac"), "AAC");
+    }
+
+    #[test]
+    fn rate_labels() {
+        assert_eq!(rate_label(48_000).as_deref(), Some("48 kHz"));
+        assert_eq!(rate_label(44_100).as_deref(), Some("44.1 kHz"));
+        assert_eq!(rate_label(0), None);
+    }
+
+    #[test]
+    fn device_quality_checks() {
+        let mut dev = DeviceInfo {
+            sink_name: "bluez_output.AA.1".into(),
+            description: "Soundcore Space One".into(),
+            state: "SUSPENDED".into(),
+            kind: DeviceKind::Bluetooth,
+            codec: Some("ldac".into()),
+            profile: Some("a2dp-sink".into()),
+            card_profile: Some("a2dp-sink".into()),
+            rate_hz: 48_000,
+            address: Some("AA:BB".into()),
+            card_name: Some("bluez_card.AA".into()),
+            is_default: false,
+        };
+        assert!(!dev.is_headset_mode());
+        assert!(dev.warnings().is_empty());
+        assert_eq!(dev.path_summary(), "Bluetooth · LDAC · 48 kHz");
+
+        dev.card_profile = Some("headset-head-unit".into());
+        assert!(dev.is_headset_mode());
+        assert_eq!(dev.warnings().len(), 1);
+
+        dev.card_profile = Some("a2dp-sink".into());
+        dev.rate_hz = 44_100;
+        assert_eq!(dev.warnings().len(), 1);
+    }
+
+    #[test]
+    fn normalize_repairs_config() {
+        let mut config = AppConfig {
+            active_profile: "missing".into(),
+            ..AppConfig::default()
+        };
+        config.profiles[0].listeners[0].id = "bad id!".into();
+        config.profiles[0].listeners[1].id = "bad id!".into();
+        config.profiles[0].listeners[0].volume = 250;
+        config.profiles[0].listeners[0].delay_ms = 99_999;
+        config.normalize();
+        assert_eq!(config.active_profile, "movie-night");
+        let p = config.active_profile();
+        assert_eq!(p.listeners[0].volume, 100);
+        assert_eq!(p.listeners[0].delay_ms, MAX_DELAY_MS);
+        assert_ne!(p.listeners[0].id, p.listeners[1].id);
+        assert!(p.listeners.iter().all(|l| l
+            .id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')));
+    }
+}

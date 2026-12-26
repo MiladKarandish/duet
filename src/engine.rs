@@ -1,0 +1,1372 @@
+//! The session state machine.
+//!
+//! `Engine` owns the user's configuration and, when a movie night is active, a
+//! live PipeWire session. It is deliberately synchronous and free of UI code:
+//! a background worker calls `tick()` periodically and on every change, and
+//! the GUI/CLI render snapshots of it.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::{anyhow, Result};
+
+use crate::audio::{AudioBackend, LoopbackSpec, StreamInfo, MIX_SINK_DESCRIPTION, MIX_SINK_NAME};
+use crate::config;
+use crate::model::{AppConfig, DeviceInfo, DeviceKind, Listener, Profile, MAX_DELAY_MS};
+use crate::runtime::{self, SessionRecord};
+use crate::tone;
+
+/// How a listener's path is doing right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListenerStatus {
+    /// No session is running.
+    Stopped,
+    /// The session is running, but no headphone is assigned.
+    Idle,
+    /// A path is being created or is waiting for its stream to appear.
+    Connecting,
+    /// Audio is flowing through the loopback stream with this index.
+    Active { stream_index: u32 },
+    /// Waiting for the assigned output device to show up in PipeWire.
+    Waiting { reason: String },
+    /// Something went wrong for this listener.
+    Error { message: String },
+}
+
+impl ListenerStatus {
+    pub fn is_active(&self) -> bool {
+        matches!(self, ListenerStatus::Active { .. })
+    }
+
+    /// Short human-readable label for status lines.
+    pub fn label(&self) -> String {
+        match self {
+            ListenerStatus::Stopped => "Stopped".to_string(),
+            ListenerStatus::Idle => "No headphone assigned".to_string(),
+            ListenerStatus::Connecting => "Connecting…".to_string(),
+            ListenerStatus::Active { .. } => "Active".to_string(),
+            ListenerStatus::Waiting { reason } => reason.clone(),
+            ListenerStatus::Error { message } => message.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ListenerView {
+    pub id: String,
+    pub name: String,
+    pub device: Option<String>,
+    pub volume: u8,
+    pub muted: bool,
+    pub delay_ms: u32,
+    pub status: ListenerStatus,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionView {
+    pub running: bool,
+    pub mix_present: bool,
+    pub listeners: Vec<ListenerView>,
+}
+
+/// Everything a front-end needs to render the current state.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub config: AppConfig,
+    pub profile: Profile,
+    pub devices: Vec<DeviceInfo>,
+    pub default_sink: Option<String>,
+    pub session: SessionView,
+    pub warnings: Vec<String>,
+    pub notice: Option<String>,
+}
+
+impl Snapshot {
+    /// True when a session is running and every assigned listener is active.
+    pub fn all_listeners_active(&self) -> bool {
+        self.session.running
+            && !self.session.listeners.is_empty()
+            && self.session.listeners.iter().all(|l| l.status.is_active())
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct ListenerState {
+    loopback_name: Option<String>,
+    target_sink: Option<String>,
+    delay_ms: u32,
+    applied_stream_index: Option<u32>,
+    applied_volume: Option<u8>,
+    applied_muted: Option<bool>,
+    just_restarted: bool,
+    restarted_at: Option<Instant>,
+    status: Option<ListenerStatus>,
+}
+
+impl ListenerState {
+    fn reset_applied(&mut self) {
+        self.applied_stream_index = None;
+        self.applied_volume = None;
+        self.applied_muted = None;
+    }
+
+    fn status(&self) -> ListenerStatus {
+        self.status.clone().unwrap_or(ListenerStatus::Stopped)
+    }
+}
+
+struct SessionState {
+    previous_default: Option<String>,
+    take_default: bool,
+    master_volume: u8,
+    listeners: HashMap<String, ListenerState>,
+}
+
+/// The engine. See the module docs for the split of responsibilities.
+pub struct Engine {
+    backend: Box<dyn AudioBackend>,
+    config: AppConfig,
+    config_path: Option<PathBuf>,
+    runtime_path: Option<PathBuf>,
+    devices: Vec<DeviceInfo>,
+    default_sink: Option<String>,
+    mix_sink_present: bool,
+    session: Option<SessionState>,
+    notice: Option<String>,
+    config_error: Option<String>,
+}
+
+impl Engine {
+    pub fn new(
+        backend: Box<dyn AudioBackend>,
+        mut config: AppConfig,
+        config_path: Option<PathBuf>,
+        runtime_path: Option<PathBuf>,
+    ) -> Self {
+        config.normalize();
+        Self {
+            backend,
+            config,
+            config_path,
+            runtime_path,
+            devices: Vec::new(),
+            default_sink: None,
+            mix_sink_present: false,
+            session: None,
+            notice: None,
+            config_error: None,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Snapshots
+    // ------------------------------------------------------------------
+
+    pub fn snapshot(&self) -> Snapshot {
+        let profile = self.config.active_profile().clone();
+        let running = self.session.is_some();
+        let mut warnings = Vec::new();
+        let mut listener_views = Vec::new();
+        let mut seen_devices: HashMap<&str, &str> = HashMap::new();
+
+        for listener in &profile.listeners {
+            let status = self
+                .session
+                .as_ref()
+                .and_then(|s| s.listeners.get(&listener.id))
+                .map(ListenerState::status)
+                .unwrap_or(ListenerStatus::Stopped);
+
+            if running {
+                match listener.device.as_deref() {
+                    None => warnings.push(format!("{} has no headphone assigned.", listener.name)),
+                    Some(device) => {
+                        if let Some(previous) = seen_devices.get(device) {
+                            warnings.push(format!(
+                                "{} and {} are both using the same output device.",
+                                previous, listener.name
+                            ));
+                        } else {
+                            seen_devices.insert(device, &listener.name);
+                        }
+                        match self.devices.iter().find(|d| d.sink_name == device) {
+                            Some(dev) => warnings.extend(dev.warnings()),
+                            None => warnings.push(format!(
+                                "Waiting for {}'s headphones to connect.",
+                                listener.name
+                            )),
+                        }
+                    }
+                }
+                if let ListenerStatus::Error { message } = &status {
+                    warnings.push(format!("{}: {}", listener.name, message));
+                }
+            }
+
+            listener_views.push(ListenerView {
+                id: listener.id.clone(),
+                name: listener.name.clone(),
+                device: listener.device.clone(),
+                volume: listener.volume,
+                muted: listener.muted,
+                delay_ms: listener.delay_ms,
+                status,
+            });
+        }
+
+        Snapshot {
+            config: self.config.clone(),
+            profile,
+            devices: self.devices.clone(),
+            default_sink: self.default_sink.clone(),
+            session: SessionView {
+                running,
+                mix_present: self.mix_sink_present,
+                listeners: listener_views,
+            },
+            warnings,
+            notice: self.notice.clone().or_else(|| self.config_error.clone()),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// Attach a user-facing message to the next snapshot (used by the worker
+    /// for command errors such as a failed `start`).
+    pub fn report(&mut self, message: impl Into<String>) {
+        self.notice = Some(message.into());
+    }
+
+    // ------------------------------------------------------------------
+    // Periodic reconciliation
+    // ------------------------------------------------------------------
+
+    /// Refresh device state and make sure the running session is healthy.
+    /// Cheap enough to call every ~1.5 s; also called after every change.
+    pub fn tick(&mut self) {
+        self.notice = None;
+        if let Err(err) = self.tick_inner() {
+            self.notice = Some(format!("{err:#}"));
+        }
+    }
+
+    fn tick_inner(&mut self) -> Result<()> {
+        self.devices = self.backend.list_devices()?;
+        self.default_sink = self.backend.default_sink()?;
+        self.mix_sink_present = self.backend.mix_sink_present(MIX_SINK_NAME)?;
+
+        let Some(mut session) = self.session.take() else {
+            return Ok(());
+        };
+        let result = self.reconcile(&mut session);
+        self.session = Some(session);
+        result
+    }
+
+    fn reconcile(&mut self, session: &mut SessionState) -> Result<()> {
+        let profile = self.config.active_profile().clone();
+        session.master_volume = profile.master_volume;
+
+        if !self.mix_sink_present {
+            // PipeWire may have restarted or the sink was removed externally.
+            self.backend
+                .create_mix_sink(MIX_SINK_NAME, MIX_SINK_DESCRIPTION)?;
+            self.mix_sink_present = true;
+            if session.take_default {
+                self.backend.set_default_sink(MIX_SINK_NAME)?;
+                self.default_sink = Some(MIX_SINK_NAME.to_string());
+            }
+            self.backend
+                .set_master_volume(MIX_SINK_NAME, session.master_volume)?;
+            for state in session.listeners.values_mut() {
+                state.reset_applied();
+            }
+        }
+
+        let streams = self.backend.list_streams()?;
+
+        // Forget listeners that were removed from the profile.
+        let active_ids: Vec<String> = profile.listeners.iter().map(|l| l.id.clone()).collect();
+        session.listeners.retain(|id, st| {
+            let keep = active_ids.contains(id);
+            if !keep {
+                if let Some(name) = &st.loopback_name {
+                    let _ = self.backend.stop_loopback(name);
+                }
+            }
+            keep
+        });
+
+        let mut errors = Vec::new();
+        for listener in &profile.listeners {
+            let state = session
+                .listeners
+                .entry(listener.id.clone())
+                .or_insert_with(|| ListenerState {
+                    loopback_name: Some(listener.loopback_name()),
+                    ..Default::default()
+                });
+            if let Err(err) =
+                reconcile_listener(&mut *self.backend, listener, state, &self.devices, &streams)
+            {
+                state.status = Some(ListenerStatus::Error {
+                    message: first_line(&format!("{err:#}")),
+                });
+                errors.push(format!("{}: {err:#}", listener.name));
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!(errors.join("; ")))
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Session lifecycle
+    // ------------------------------------------------------------------
+
+    /// Begin a session for the active profile.
+    pub fn start(&mut self) -> Result<()> {
+        if self.session.is_some() {
+            return Ok(());
+        }
+        self.notice = None;
+        self.config.normalize();
+
+        // Handle leftovers of a previous crashed session, and refuse to stomp
+        // on a session owned by another live Duet process.
+        if let Some(path) = self.runtime_path.clone() {
+            if let Some(record) = runtime::load_record_from(&path) {
+                let owned_by_us = record.owner_pid == std::process::id();
+                let owner_alive = record.owner_pid != 0 && runtime::pid_alive(record.owner_pid);
+                if !owned_by_us && owner_alive {
+                    return Err(anyhow!(
+                        "a Duet session is already running (pid {}); stop it first",
+                        record.owner_pid
+                    ));
+                }
+                let _ = stop_external(&mut *self.backend, Some(record));
+            } else {
+                // No record, but maybe orphaned objects from an older run.
+                let _ = self.backend.cleanup_stale();
+            }
+        } else {
+            let _ = self.backend.cleanup_stale();
+        }
+
+        // Refresh the view after cleanup so previous_default is meaningful.
+        self.devices = self.backend.list_devices()?;
+        self.auto_assign_initial_devices();
+        self.default_sink = self.backend.default_sink()?;
+        let existing_default = self
+            .default_sink
+            .clone()
+            .filter(|d| d != MIX_SINK_NAME && !d.is_empty());
+        let profile = self.config.active_profile().clone();
+
+        self.backend
+            .create_mix_sink(MIX_SINK_NAME, MIX_SINK_DESCRIPTION)?;
+        self.mix_sink_present = true;
+
+        let start_result = (|| -> Result<()> {
+            if profile.use_as_default_sink {
+                self.backend.set_default_sink(MIX_SINK_NAME)?;
+                // Adopt whatever is already playing so the movie follows us.
+                let streams = self.backend.list_streams()?;
+                for stream in streams
+                    .iter()
+                    .filter(|s| !s.is_duet && s.sink_name.as_deref() != Some(MIX_SINK_NAME))
+                {
+                    // A stream that refuses to move is not fatal.
+                    let _ = self.backend.move_stream(stream.index, MIX_SINK_NAME);
+                }
+            }
+            self.backend
+                .set_master_volume(MIX_SINK_NAME, profile.master_volume)?;
+            Ok(())
+        })();
+
+        if let Err(err) = start_result {
+            let _ = self.backend.destroy_mix_sink(MIX_SINK_NAME);
+            self.mix_sink_present = false;
+            if let Some(prev) = &existing_default {
+                let _ = self.backend.set_default_sink(prev);
+            }
+            return Err(err);
+        }
+
+        let listeners = profile
+            .listeners
+            .iter()
+            .map(|l| {
+                (
+                    l.id.clone(),
+                    ListenerState {
+                        loopback_name: Some(l.loopback_name()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+
+        self.session = Some(SessionState {
+            previous_default: existing_default,
+            take_default: profile.use_as_default_sink,
+            master_volume: profile.master_volume,
+            listeners,
+        });
+
+        self.write_record();
+        self.tick();
+        // Errors during the first tick end up in `notice` and snapshot
+        // warnings, while the session itself stays up and keeps retrying.
+        Ok(())
+    }
+
+    /// On a fresh profile with no headphone chosen yet, pick the connected
+    /// Bluetooth outputs first (then built-in analog audio) so the first click
+    /// on "Start Movie Night" just works. Only applies when every listener is
+    /// unassigned, never overriding a deliberate choice.
+    fn auto_assign_initial_devices(&mut self) {
+        if !self
+            .config
+            .active_profile()
+            .listeners
+            .iter()
+            .all(|l| l.device.is_none())
+        {
+            return;
+        }
+        let mut candidates: Vec<String> = Vec::new();
+        for device in self
+            .devices
+            .iter()
+            .filter(|d| d.kind == DeviceKind::Bluetooth)
+        {
+            if !candidates.contains(&device.sink_name) {
+                candidates.push(device.sink_name.clone());
+            }
+        }
+        for device in self
+            .devices
+            .iter()
+            .filter(|d| d.kind == DeviceKind::Wired && d.sink_name.contains("analog"))
+        {
+            if !candidates.contains(&device.sink_name) {
+                candidates.push(device.sink_name.clone());
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for (index, listener) in self
+            .config
+            .active_profile_mut()
+            .listeners
+            .iter_mut()
+            .enumerate()
+        {
+            if let Some(choice) = candidates.get(index) {
+                listener.device = Some(choice.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist();
+        }
+    }
+
+    /// End the session, restoring the previous default sink and streams.
+    pub fn stop(&mut self) -> Result<()> {
+        let Some(mut session) = self.session.take() else {
+            return Ok(());
+        };
+        let mut errors: Vec<String> = Vec::new();
+
+        // Stop every loopback (by recorded state and by profile, in case a
+        // state entry was never created).
+        for (id, state) in session.listeners.iter_mut() {
+            let name = state
+                .loopback_name
+                .clone()
+                .unwrap_or_else(|| format!("duet_{id}"));
+            if let Err(err) = self.backend.stop_loopback(&name) {
+                errors.push(format!("{err:#}"));
+            }
+        }
+        for listener in &self.config.active_profile().listeners {
+            if !session.listeners.contains_key(&listener.id) {
+                let _ = self.backend.stop_loopback(&listener.loopback_name());
+            }
+        }
+
+        let devices = self.backend.list_devices().unwrap_or_default();
+        let current_default = self.backend.default_sink().unwrap_or(None);
+        let target = session
+            .previous_default
+            .clone()
+            .filter(|p| p != MIX_SINK_NAME && devices.iter().any(|d| &d.sink_name == p))
+            .or_else(|| fallback_default(&devices));
+
+        if let Ok(streams) = self.backend.list_streams() {
+            for stream in streams
+                .iter()
+                .filter(|s| !s.is_duet && s.sink_name.as_deref() == Some(MIX_SINK_NAME))
+            {
+                if let Some(target) = &target {
+                    let _ = self.backend.move_stream(stream.index, target);
+                }
+            }
+        }
+        if current_default.as_deref() == Some(MIX_SINK_NAME) {
+            if let Some(target) = &target {
+                if let Err(err) = self.backend.set_default_sink(target) {
+                    errors.push(format!("{err:#}"));
+                }
+            }
+        }
+        if let Err(err) = self.backend.destroy_mix_sink(MIX_SINK_NAME) {
+            errors.push(format!("{err:#}"));
+        }
+        self.clear_record();
+        self.tick();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!(errors.join("; ")))
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Editing the active profile
+    // ------------------------------------------------------------------
+
+    fn after_change(&mut self) {
+        self.persist();
+        self.write_record();
+        self.tick();
+    }
+
+    fn persist(&mut self) {
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        match config::save_to(&path, &self.config) {
+            Ok(()) => self.config_error = None,
+            Err(err) => self.config_error = Some(format!("Could not save settings: {err:#}")),
+        }
+    }
+
+    fn write_record(&mut self) {
+        let Some(path) = self.runtime_path.clone() else {
+            return;
+        };
+        let Some(session) = &self.session else {
+            return;
+        };
+        let record = SessionRecord::build(
+            MIX_SINK_NAME,
+            session.previous_default.clone(),
+            session.take_default,
+            self.config.active_profile().master_volume,
+            &self.config.active_profile().listeners,
+        );
+        if let Err(err) = runtime::save_record_to(&path, &record) {
+            self.config_error = Some(format!("Could not save session state: {err:#}"));
+        }
+    }
+
+    fn clear_record(&mut self) {
+        if let Some(path) = &self.runtime_path {
+            runtime::clear_record_at(path);
+        }
+    }
+
+    fn listener_mut(&mut self, id: &str) -> Option<&mut Listener> {
+        self.config
+            .active_profile_mut()
+            .listeners
+            .iter_mut()
+            .find(|l| l.id == id)
+    }
+
+    pub fn set_listener_device(&mut self, id: &str, device: Option<String>) {
+        if let Some(listener) = self.listener_mut(id) {
+            listener.device = device.filter(|d| !d.is_empty());
+            self.after_change();
+        }
+    }
+
+    pub fn set_listener_volume(&mut self, id: &str, volume: u8) {
+        if let Some(listener) = self.listener_mut(id) {
+            let volume = volume.min(100);
+            if listener.volume != volume {
+                listener.volume = volume;
+                self.after_change();
+            }
+        }
+    }
+
+    pub fn set_listener_muted(&mut self, id: &str, muted: bool) {
+        if let Some(listener) = self.listener_mut(id) {
+            if listener.muted != muted {
+                listener.muted = muted;
+                self.after_change();
+            }
+        }
+    }
+
+    pub fn set_listener_delay(&mut self, id: &str, delay_ms: u32) {
+        if let Some(listener) = self.listener_mut(id) {
+            let delay_ms = delay_ms.min(MAX_DELAY_MS);
+            if listener.delay_ms != delay_ms {
+                listener.delay_ms = delay_ms;
+                self.after_change();
+            }
+        }
+    }
+
+    pub fn rename_listener(&mut self, id: &str, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(listener) = self.listener_mut(id) {
+            if listener.name != trimmed {
+                listener.name = trimmed.to_string();
+                self.after_change();
+            }
+        }
+    }
+
+    pub fn set_master_volume(&mut self, volume: u8) {
+        let volume = volume.min(100);
+        if self.config.active_profile().master_volume == volume {
+            return;
+        }
+        self.config.active_profile_mut().master_volume = volume;
+        if let Some(session) = self.session.as_mut() {
+            session.master_volume = volume;
+        }
+        if self.session.is_some() && self.mix_sink_present {
+            if let Err(err) = self.backend.set_master_volume(MIX_SINK_NAME, volume) {
+                self.notice = Some(format!("{err:#}"));
+            }
+        }
+        self.after_change();
+    }
+
+    // ------------------------------------------------------------------
+    // Profiles
+    // ------------------------------------------------------------------
+
+    pub fn set_profile(&mut self, id: &str) {
+        if self.config.active_profile == id || !self.config.profiles.iter().any(|p| p.id == id) {
+            return;
+        }
+        self.config.active_profile = id.to_string();
+        let profile = self.config.active_profile().clone();
+        if let Some(session) = self.session.as_mut() {
+            session.master_volume = profile.master_volume;
+        }
+        if self.session.is_some() && self.mix_sink_present {
+            if let Err(err) = self
+                .backend
+                .set_master_volume(MIX_SINK_NAME, profile.master_volume)
+            {
+                self.notice = Some(format!("{err:#}"));
+            }
+        }
+        self.after_change();
+    }
+
+    /// Create a new profile from the current settings and make it active.
+    pub fn add_profile(&mut self, name: &str) -> String {
+        let name = if name.trim().is_empty() {
+            "New Profile"
+        } else {
+            name.trim()
+        };
+        let base = slugify(name);
+        let mut id = base.clone();
+        let mut n = 2;
+        while self.config.profiles.iter().any(|p| p.id == id) {
+            id = format!("{base}-{n}");
+            n += 1;
+        }
+        let current = self.config.active_profile().clone();
+        let mut profile = Profile::new(&id, name);
+        profile.listeners = current.listeners;
+        profile.master_volume = current.master_volume;
+        profile.use_as_default_sink = current.use_as_default_sink;
+        self.config.profiles.push(profile);
+        self.config.active_profile = id.clone();
+        if let Some(session) = self.session.as_mut() {
+            session.master_volume = self.config.active_profile().master_volume;
+        }
+        self.after_change();
+        id
+    }
+
+    pub fn rename_profile(&mut self, id: &str, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(profile) = self.config.profiles.iter_mut().find(|p| p.id == id) {
+            if profile.name != trimmed {
+                profile.name = trimmed.to_string();
+                self.after_change();
+            }
+        }
+    }
+
+    /// Delete a profile. The last remaining profile cannot be deleted.
+    /// Returns true when a profile was removed.
+    pub fn delete_profile(&mut self, id: &str) -> bool {
+        if self.config.profiles.len() <= 1 {
+            return false;
+        }
+        let Some(index) = self.config.profiles.iter().position(|p| p.id == id) else {
+            return false;
+        };
+        self.config.profiles.remove(index);
+        if self.config.active_profile == id {
+            self.config.active_profile = self.config.profiles[0].id.clone();
+            let profile = self.config.active_profile().clone();
+            if let Some(session) = self.session.as_mut() {
+                session.master_volume = profile.master_volume;
+            }
+            if self.session.is_some() && self.mix_sink_present {
+                if let Err(err) = self
+                    .backend
+                    .set_master_volume(MIX_SINK_NAME, profile.master_volume)
+                {
+                    self.notice = Some(format!("{err:#}"));
+                }
+            }
+        }
+        self.after_change();
+        true
+    }
+
+    // ------------------------------------------------------------------
+    // Sound check
+    // ------------------------------------------------------------------
+
+    /// Play the sync test tone through the active session.
+    pub fn play_test_tone(&mut self) -> Result<()> {
+        if self.session.is_none() {
+            return Err(anyhow!("start Movie Night before playing the test tone"));
+        }
+        if !self.mix_sink_present {
+            return Err(anyhow!("the Duet mix sink is not available right now"));
+        }
+        let path = config::cache_dir().join("test-tone.wav");
+        tone::write_test_tone(&path)?;
+        self.backend.play_file(MIX_SINK_NAME, &path)
+    }
+}
+
+/// Restore the system and remove Duet objects when no engine owns the session
+/// (used for crash cleanup and `duet stop`). Returns human-readable notes.
+pub fn stop_external(
+    backend: &mut dyn AudioBackend,
+    record: Option<SessionRecord>,
+) -> Result<Vec<String>> {
+    let mut notes = Vec::new();
+    let devices = backend.list_devices().unwrap_or_default();
+    let current_default = backend.default_sink().ok().flatten();
+
+    let target = record
+        .as_ref()
+        .and_then(|r| r.previous_default.clone())
+        .filter(|p| p != MIX_SINK_NAME && devices.iter().any(|d| &d.sink_name == p))
+        .or_else(|| fallback_default(&devices));
+
+    if let Ok(streams) = backend.list_streams() {
+        for stream in streams
+            .iter()
+            .filter(|s| !s.is_duet && s.sink_name.as_deref() == Some(MIX_SINK_NAME))
+        {
+            if let Some(target) = &target {
+                if backend.move_stream(stream.index, target).is_ok() {
+                    notes.push(format!("moved `{}` to {target}", stream.app_name));
+                }
+            }
+        }
+    }
+    if current_default.as_deref() == Some(MIX_SINK_NAME) {
+        if let Some(target) = &target {
+            if backend.set_default_sink(target).is_ok() {
+                notes.push(format!("restored default output to {target}"));
+            }
+        }
+    }
+    match backend.cleanup_stale() {
+        Ok(mut cleaned) => notes.append(&mut cleaned),
+        Err(err) => notes.push(format!("cleanup warning: {err:#}")),
+    }
+    Ok(notes)
+}
+
+/// Pick a sensible fallback default output: prefer wired analog audio, then
+/// any wired output, then whatever is listed first.
+pub fn fallback_default(devices: &[DeviceInfo]) -> Option<String> {
+    devices
+        .iter()
+        .find(|d| d.kind == DeviceKind::Wired && d.sink_name.contains("analog"))
+        .or_else(|| devices.iter().find(|d| d.kind == DeviceKind::Wired))
+        .or_else(|| devices.first())
+        .map(|d| d.sink_name.clone())
+}
+
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or(text).to_string()
+}
+
+/// Turn a human name into a stable profile id.
+pub fn slugify(name: &str) -> String {
+    let mut result = String::new();
+    let mut last_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            result.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !result.is_empty() && !last_dash {
+            result.push('-');
+            last_dash = true;
+        }
+    }
+    while result.ends_with('-') {
+        result.pop();
+    }
+    if result.is_empty() {
+        "profile".to_string()
+    } else {
+        result
+    }
+}
+
+/// Reconcile one listener against the desired state. Free function so that the
+/// borrow checker has an easy time and the logic stays focused.
+fn reconcile_listener(
+    backend: &mut dyn AudioBackend,
+    listener: &Listener,
+    state: &mut ListenerState,
+    devices: &[DeviceInfo],
+    streams: &[StreamInfo],
+) -> Result<()> {
+    let loopback = listener.loopback_name();
+    state.loopback_name = Some(loopback.clone());
+
+    // 1. No headphone assigned.
+    let Some(device_name) = listener.device.as_deref() else {
+        stop_listener(backend, state, &loopback)?;
+        state.target_sink = None;
+        state.delay_ms = 0;
+        state.status = Some(ListenerStatus::Idle);
+        return Ok(());
+    };
+
+    // 2. Assigned headphone is not connected right now.
+    if !devices.iter().any(|d| d.sink_name == device_name) {
+        stop_listener(backend, state, &loopback)?;
+        state.target_sink = None;
+        state.delay_ms = 0;
+        state.status = Some(ListenerStatus::Waiting {
+            reason: "Waiting for headphones to connect".to_string(),
+        });
+        return Ok(());
+    }
+
+    // 3. (Re)create the loopback when its spec changed or the process died.
+    let alive = backend.loopback_process_alive(&loopback);
+    let spec_changed =
+        state.target_sink.as_deref() != Some(device_name) || state.delay_ms != listener.delay_ms;
+    if spec_changed || !alive {
+        spawn_listener(backend, listener, state, device_name)?;
+        return Ok(());
+    }
+
+    // 4. Make sure the playback stream exists and is linked to the right sink.
+    let expected_node = format!("output.{loopback}");
+    let stream = streams
+        .iter()
+        .find(|s| s.node_name.as_deref() == Some(expected_node.as_str()));
+
+    match stream {
+        Some(stream) if stream.sink_name.as_deref() == Some(device_name) => {
+            // (Re)apply volume and mute whenever the stream or settings change.
+            if state.applied_stream_index != Some(stream.index)
+                || state.applied_volume != Some(listener.volume)
+            {
+                backend.set_stream_volume(stream.index, listener.volume)?;
+                state.applied_stream_index = Some(stream.index);
+                state.applied_volume = Some(listener.volume);
+            }
+            if state.applied_muted != Some(listener.muted) {
+                backend.set_stream_mute(stream.index, listener.muted)?;
+                state.applied_muted = Some(listener.muted);
+            }
+            state.just_restarted = false;
+            state.restarted_at = None;
+            state.status = Some(ListenerStatus::Active {
+                stream_index: stream.index,
+            });
+            Ok(())
+        }
+        Some(_wrong_sink) => {
+            // Stream exists but is not on the intended sink. Give a freshly
+            // spawned loopback a moment to settle, otherwise recreate it.
+            let settled = state
+                .restarted_at
+                .map(|t| t.elapsed().as_millis() < 1500)
+                .unwrap_or(false);
+            if state.just_restarted && settled {
+                state.status = Some(ListenerStatus::Connecting);
+                Ok(())
+            } else {
+                spawn_listener(backend, listener, state, device_name)?;
+                Ok(())
+            }
+        }
+        None => {
+            // Stream has not appeared yet, or the loopback lost it.
+            let stuck = state
+                .restarted_at
+                .map(|t| t.elapsed().as_secs_f32() > 4.0)
+                .unwrap_or(true);
+            if state.just_restarted && !stuck {
+                state.status = Some(ListenerStatus::Connecting);
+                Ok(())
+            } else {
+                spawn_listener(backend, listener, state, device_name)?;
+                Ok(())
+            }
+        }
+    }
+}
+
+fn spawn_listener(
+    backend: &mut dyn AudioBackend,
+    listener: &Listener,
+    state: &mut ListenerState,
+    device_name: &str,
+) -> Result<()> {
+    let loopback = listener.loopback_name();
+    let spec = LoopbackSpec {
+        name: loopback.clone(),
+        source_sink: MIX_SINK_NAME.to_string(),
+        target_sink: device_name.to_string(),
+        delay_ms: listener.delay_ms,
+    };
+    if let Err(err) = backend.start_loopback(&spec) {
+        state.target_sink = None;
+        state.delay_ms = 0;
+        state.status = Some(ListenerStatus::Error {
+            message: first_line(&format!("{err:#}")),
+        });
+        return Err(err);
+    }
+    state.target_sink = Some(device_name.to_string());
+    state.delay_ms = listener.delay_ms;
+    state.just_restarted = true;
+    state.restarted_at = Some(Instant::now());
+    state.reset_applied();
+    state.status = Some(ListenerStatus::Connecting);
+    Ok(())
+}
+
+fn stop_listener(
+    backend: &mut dyn AudioBackend,
+    state: &mut ListenerState,
+    loopback: &str,
+) -> Result<()> {
+    let was_alive = backend.loopback_process_alive(loopback);
+    if was_alive || state.target_sink.is_some() {
+        backend.stop_loopback(loopback)?;
+    }
+    state.reset_applied();
+    state.just_restarted = false;
+    state.restarted_at = None;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::mock::{MockBackend, MockHandle};
+    use crate::model::DeviceKind;
+
+    fn two_bt_devices() -> Vec<DeviceInfo> {
+        vec![
+            DeviceInfo {
+                sink_name: "bluez_output.AA.1".into(),
+                description: "soundcore Space One".into(),
+                state: "SUSPENDED".into(),
+                kind: DeviceKind::Bluetooth,
+                codec: Some("ldac".into()),
+                profile: Some("a2dp-sink".into()),
+                card_profile: Some("a2dp-sink".into()),
+                rate_hz: 48_000,
+                address: Some("AA".into()),
+                card_name: Some("bluez_card.AA".into()),
+                is_default: true,
+            },
+            DeviceInfo {
+                sink_name: "bluez_output.BB.1".into(),
+                description: "Soundcore Life Note 3i".into(),
+                state: "SUSPENDED".into(),
+                kind: DeviceKind::Bluetooth,
+                codec: Some("sbc".into()),
+                profile: Some("a2dp-sink".into()),
+                card_profile: Some("a2dp-sink".into()),
+                rate_hz: 48_000,
+                address: Some("BB".into()),
+                card_name: Some("bluez_card.BB".into()),
+                is_default: false,
+            },
+            DeviceInfo {
+                sink_name: "alsa_output.builtin.analog-stereo".into(),
+                description: "Built-in Audio Analog Stereo".into(),
+                state: "SUSPENDED".into(),
+                kind: DeviceKind::Wired,
+                codec: None,
+                profile: None,
+                card_profile: None,
+                rate_hz: 48_000,
+                address: None,
+                card_name: None,
+                is_default: false,
+            },
+        ]
+    }
+
+    struct Fixture {
+        engine: Engine,
+        mock: MockHandle,
+        config_path: PathBuf,
+        runtime_path: PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let Some(dir) = self.config_path.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    fn fixture() -> Fixture {
+        let tag = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(format!("duet-engine-test-{tag}"));
+        let config_path = dir.join("config.json");
+        let runtime_path = dir.join("session.json");
+
+        let mut config = AppConfig::default();
+        {
+            let p = config.active_profile_mut();
+            p.listeners[0].device = Some("bluez_output.AA.1".into());
+            p.listeners[0].volume = 70;
+            p.listeners[1].device = Some("bluez_output.BB.1".into());
+            p.listeners[1].volume = 55;
+            p.listeners[1].delay_ms = 140;
+        }
+        let backend = MockBackend::new(two_bt_devices());
+        let mock = backend.handle();
+        let engine = Engine::new(
+            Box::new(backend),
+            config,
+            Some(config_path.clone()),
+            Some(runtime_path.clone()),
+        );
+        Fixture {
+            engine,
+            mock,
+            config_path,
+            runtime_path,
+        }
+    }
+
+    #[test]
+    fn start_spawns_two_paths_and_applies_settings() {
+        let mut f = fixture();
+        f.engine.start().unwrap();
+        f.engine.tick();
+        let snap = f.engine.snapshot();
+        assert!(snap.session.running);
+        assert_eq!(snap.session.listeners.len(), 2);
+        for l in &snap.session.listeners {
+            assert!(l.status.is_active(), "{:?}", l.status);
+        }
+        let loopbacks = f.mock.loopbacks();
+        assert_eq!(loopbacks["duet_a"].delay_ms, 0);
+        assert_eq!(loopbacks["duet_b"].delay_ms, 140);
+        assert_eq!(loopbacks["duet_a"].target_sink, "bluez_output.AA.1");
+        assert_eq!(loopbacks["duet_b"].target_sink, "bluez_output.BB.1");
+        assert_eq!(f.mock.duet_stream("duet_a").unwrap().volume, Some(70));
+        assert_eq!(f.mock.duet_stream("duet_b").unwrap().volume, Some(55));
+        assert_eq!(f.mock.default_sink().as_deref(), Some("duet_mix"));
+        assert!(runtime::load_record_from(&f.runtime_path).is_some());
+    }
+
+    #[test]
+    fn start_adopts_streams_and_stop_restores_everything() {
+        let mut f = fixture();
+        f.engine.tick();
+        let playing = f.mock.add_stream("mpv", "bluez_output.AA.1");
+        f.engine.start().unwrap();
+        f.engine.tick();
+        assert_eq!(
+            f.mock.stream(playing).unwrap().sink_name.as_deref(),
+            Some("duet_mix"),
+            "an already playing stream should be adopted by the session"
+        );
+
+        f.engine.stop().unwrap();
+        let snap = f.engine.snapshot();
+        assert!(!snap.session.running);
+        assert_eq!(snap.default_sink.as_deref(), Some("bluez_output.AA.1"));
+        assert_eq!(
+            f.mock.stream(playing).unwrap().sink_name.as_deref(),
+            Some("bluez_output.AA.1"),
+            "adopted stream should be handed back to the previous output"
+        );
+        assert!(!f.mock.mix_present());
+        assert!(f.mock.loopbacks().is_empty());
+        assert!(f.mock.duet_stream("duet_a").is_none());
+        assert!(runtime::load_record_from(&f.runtime_path).is_none());
+        assert_eq!(
+            runtime::load_record_from(&f.config_path.with_file_name("session.json")),
+            None
+        );
+    }
+
+    #[test]
+    fn delay_change_restarts_only_that_loopback_and_reapplies_volume() {
+        let mut f = fixture();
+        f.engine.start().unwrap();
+        f.engine.tick();
+        let a_before = f.mock.duet_stream("duet_a").unwrap();
+
+        f.engine.set_listener_delay("b", 220);
+        f.engine.tick();
+        let snap = f.engine.snapshot();
+        for l in &snap.session.listeners {
+            assert!(l.status.is_active(), "{:?}", l.status);
+        }
+        let loopbacks = f.mock.loopbacks();
+        assert_eq!(loopbacks["duet_b"].delay_ms, 220);
+        assert_eq!(loopbacks["duet_a"].delay_ms, 0);
+        let a_after = f.mock.duet_stream("duet_a").unwrap();
+        assert_eq!(
+            a_after.index, a_before.index,
+            "listener A must not be restarted"
+        );
+        let b = f.mock.duet_stream("duet_b").unwrap();
+        assert_eq!(b.volume, Some(55), "volume must be reapplied after respawn");
+    }
+
+    #[test]
+    fn volume_and_mute_apply_live_to_one_listener() {
+        let mut f = fixture();
+        f.engine.start().unwrap();
+        f.engine.tick();
+        f.engine.set_listener_volume("a", 33);
+        assert_eq!(f.mock.duet_stream("duet_a").unwrap().volume, Some(33));
+        assert_eq!(f.mock.duet_stream("duet_b").unwrap().volume, Some(55));
+
+        f.engine.set_listener_muted("a", true);
+        assert!(f.mock.duet_stream("duet_a").unwrap().muted);
+        assert!(!f.mock.duet_stream("duet_b").unwrap().muted);
+        f.engine.set_listener_muted("a", false);
+        assert!(!f.mock.duet_stream("duet_a").unwrap().muted);
+    }
+
+    #[test]
+    fn disconnected_headphone_waits_and_recovers() {
+        let mut f = fixture();
+        f.engine.start().unwrap();
+        f.engine.tick();
+
+        f.mock.remove_device("bluez_output.BB.1");
+        f.engine.tick();
+        let snap = f.engine.snapshot();
+        let b = snap.session.listeners.iter().find(|l| l.id == "b").unwrap();
+        assert!(
+            matches!(b.status, ListenerStatus::Waiting { .. }),
+            "{:?}",
+            b.status
+        );
+        assert!(snap.warnings.iter().any(|w| w.contains("Listener B")));
+        assert!(!f.mock.loopbacks().contains_key("duet_b"));
+        assert!(f.mock.loopbacks().contains_key("duet_a"));
+
+        f.mock.add_device(two_bt_devices().remove(1));
+        f.engine.tick(); // respawns
+        f.engine.tick(); // sees the stream
+        let snap = f.engine.snapshot();
+        let b = snap.session.listeners.iter().find(|l| l.id == "b").unwrap();
+        assert!(b.status.is_active(), "{:?}", b.status);
+        assert_eq!(f.mock.duet_stream("duet_b").unwrap().volume, Some(55));
+    }
+
+    #[test]
+    fn sound_check_tone_needs_a_running_session() {
+        let mut f = fixture();
+        assert!(f.engine.play_test_tone().is_err());
+        f.engine.start().unwrap();
+        f.engine.tick();
+        f.engine.play_test_tone().unwrap();
+        assert_eq!(f.mock.played_files().len(), 1);
+    }
+
+    #[test]
+    fn master_volume_applies_to_mix_sink() {
+        let mut f = fixture();
+        f.engine.start().unwrap();
+        f.engine.set_master_volume(80);
+        assert_eq!(f.mock.mix_volume(), Some(80));
+        assert_eq!(f.engine.snapshot().profile.master_volume, 80);
+    }
+
+    #[test]
+    fn profiles_duplicate_switch_and_delete() {
+        let mut f = fixture();
+        f.engine.tick();
+        let new_id = f.engine.add_profile("Late Night");
+        assert_eq!(new_id, "late-night");
+        assert_eq!(f.engine.snapshot().profile.name, "Late Night");
+        assert_eq!(f.engine.snapshot().profile.listeners[1].delay_ms, 140);
+
+        f.engine.set_listener_volume("a", 30);
+        assert_eq!(
+            f.engine.snapshot().config.profiles[0].listeners[0].volume,
+            70
+        );
+        f.engine.set_profile("movie-night");
+        assert_eq!(f.engine.snapshot().profile.name, "Movie Night");
+        assert_eq!(f.engine.snapshot().profile.listeners[0].volume, 70);
+
+        assert!(f.engine.delete_profile("late-night"));
+        assert_eq!(f.engine.snapshot().config.profiles.len(), 1);
+        assert!(
+            !f.engine.delete_profile("movie-night"),
+            "last profile is kept"
+        );
+    }
+
+    #[test]
+    fn switching_profile_while_running_reconciles_paths() {
+        let mut f = fixture();
+        f.engine.start().unwrap();
+        f.engine.tick();
+        f.engine.add_profile("Quiet");
+        f.engine.set_listener_delay("b", 0);
+        f.engine.set_listener_volume("a", 20);
+        f.engine.tick();
+        assert_eq!(f.mock.loopbacks()["duet_b"].delay_ms, 0);
+        assert_eq!(f.mock.duet_stream("duet_a").unwrap().volume, Some(20));
+
+        f.engine.set_profile("movie-night");
+        f.engine.tick();
+        assert_eq!(f.mock.loopbacks()["duet_b"].delay_ms, 140);
+        assert_eq!(f.mock.duet_stream("duet_a").unwrap().volume, Some(70));
+    }
+
+    #[test]
+    fn pipewire_restart_is_recovered_automatically() {
+        let mut f = fixture();
+        f.engine.start().unwrap();
+        f.engine.tick();
+
+        f.mock.wipe_graph();
+        f.engine.tick(); // recreates the mix sink and respawns loopbacks
+        assert!(f.mock.mix_present());
+        assert_eq!(f.mock.default_sink().as_deref(), Some("duet_mix"));
+        f.engine.tick();
+        let snap = f.engine.snapshot();
+        assert!(snap.session.running);
+        for l in &snap.session.listeners {
+            assert!(l.status.is_active(), "{:?}", l.status);
+        }
+    }
+
+    #[test]
+    fn external_stop_cleans_up_after_a_crash() {
+        let mut f = fixture();
+        f.engine.start().unwrap();
+        f.engine.tick();
+        let record = runtime::load_record_from(&f.runtime_path);
+        assert!(record.is_some());
+
+        // Simulate another process (or `duet stop`) cleaning up after a crash.
+        let mut backend = f.mock.backend();
+        let notes = stop_external(&mut backend, record).unwrap();
+        assert!(!notes.is_empty());
+        assert_ne!(f.mock.default_sink().as_deref(), Some("duet_mix"));
+        assert!(!f.mock.mix_present());
+        assert!(f.mock.loopbacks().is_empty());
+
+        let mut fresh = Engine::new(Box::new(backend), AppConfig::default(), None, None);
+        fresh.tick();
+        let snap = fresh.snapshot();
+        assert!(!snap.session.running);
+        assert_eq!(snap.default_sink.as_deref(), Some("bluez_output.AA.1"));
+    }
+
+    #[test]
+    fn already_running_session_is_detected_through_the_record() {
+        let mut f = fixture();
+        f.engine.start().unwrap();
+        let record = runtime::load_record_from(&f.runtime_path).unwrap();
+        assert_eq!(record.owner_pid, std::process::id());
+        // Same process id is treated as our own; verify the helper directly.
+        assert!(runtime::pid_alive(std::process::id()));
+        assert!(!runtime::pid_alive(0));
+    }
+
+    #[test]
+    fn fresh_profile_auto_assigns_connected_headphones_on_start() {
+        let backend = MockBackend::new(two_bt_devices());
+        let mock = backend.handle();
+        let mut engine = Engine::new(Box::new(backend), AppConfig::default(), None, None);
+        engine.tick();
+        engine.start().unwrap();
+        engine.tick();
+        let snap = engine.snapshot();
+        assert_eq!(
+            snap.profile.listeners[0].device.as_deref(),
+            Some("bluez_output.AA.1")
+        );
+        assert_eq!(
+            snap.profile.listeners[1].device.as_deref(),
+            Some("bluez_output.BB.1")
+        );
+        assert!(snap.all_listeners_active());
+        assert_eq!(mock.loopbacks().len(), 2);
+        engine.stop().unwrap();
+    }
+
+    #[test]
+    fn slugify_examples() {
+        assert_eq!(slugify("Late Night"), "late-night");
+        assert_eq!(slugify("  Movie   Night!! "), "movie-night");
+        assert_eq!(slugify("!!!"), "profile");
+        assert_eq!(slugify("Café"), "caf");
+    }
+}

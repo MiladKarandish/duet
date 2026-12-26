@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Duet
+Comment=Movie nights for two — shared audio, separate volume, in sync
+Exec=duet
+Icon=io.github.miladkarandish.Duet
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;
+Keywords=movie;headphones;bluetooth;pipewire;audio;sync;
+StartupNotify=true

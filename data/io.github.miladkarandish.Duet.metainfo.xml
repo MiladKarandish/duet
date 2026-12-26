@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.miladkarandish.Duet</id>
+  <name>Duet</name>
+  <summary>Movie nights for two on Linux</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      Duet plays your computer's audio through two pairs of headphones at once,
+      with a separate volume and its own delay for every listener.
+    </p>
+    <p>
+      It runs natively on PipeWire: a temporary virtual output collects the
+      movie audio and hands it to one loopback per listener. Each listener card
+      shows the active Bluetooth codec and profile, lets you tune volume and
+      sync delay, and quietly stores everything in profiles. Nothing in your
+      PipeWire or WirePlumber configuration is edited, and your previous
+      output is restored when the session ends.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.miladkarandish.Duet.desktop</launchable>
+  <url type="homepage">https://github.com/MiladKarandish/duet</url>
+  <url type="bugtracker">https://github.com/MiladKarandish/duet/issues</url>
+  <developer_name>Milad Karandish</developer_name>
+  <content_rating type="oars-1.1"/>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Audio</category>
+  </categories>
+  <releases>
+    <release version="0.1.0" date="2026-12-26">
+      <description>
+        <p>First release: shared movie-night sessions, per-listener volume and delay, test tone, profiles, quality diagnostics and a GTK4 interface.</p>
+      </description>
+    </release>
+  </releases>
+</component>
