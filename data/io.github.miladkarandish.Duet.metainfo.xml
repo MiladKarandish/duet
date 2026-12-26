@@ -2,13 +2,13 @@
 <component type="desktop-application">
   <id>io.github.miladkarandish.Duet</id>
   <name>Duet</name>
-  <summary>Movie nights for two on Linux</summary>
+  <summary>Movie nights for two or up to four on Linux</summary>
   <metadata_license>MIT</metadata_license>
   <project_license>MIT</project_license>
   <description>
     <p>
-      Duet plays your computer's audio through two pairs of headphones at once,
-      with a separate volume and its own delay for every listener.
+      Duet plays your computer's audio through up to four pairs of headphones
+      at once, with a separate volume and its own delay for every listener.
     </p>
     <p>
       It runs natively on PipeWire: a temporary virtual output collects the

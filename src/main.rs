@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "duet",
     version,
-    about = "Movie nights for two on Linux — one PC, two headphones, separate volume, in sync"
+    about = "Movie nights for two or up to four on Linux — one PC, shared audio, separate volume, in sync"
 )]
 struct Cli {
     /// Preview the interface with two simulated headphones (no audio is touched)

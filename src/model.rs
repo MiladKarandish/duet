@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 
 /// Maximum delay we allow a listener path to add (milliseconds).
 pub const MAX_DELAY_MS: u32 = 600;
+/// Most listeners the app offers to add to one profile. The engine itself
+/// handles any number; this is the UI/comfort limit (e.g. Bluetooth airtime).
+pub const MAX_LISTENERS: usize = 4;
 
 /// What kind of output device this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -528,6 +531,27 @@ mod tests {
         let mut devices = devices;
         devices.push(test_device("alsa_output.analog", DeviceKind::Wired, None));
         assert_eq!(recommended_audio_delay_ms(&profile, &devices), Some(250));
+    }
+
+    #[test]
+    fn recommended_delay_uses_the_slowest_of_up_to_four_listeners() {
+        let mut profile = Profile::default();
+        profile.listeners.push(Listener::new("c", "Listener C"));
+        profile.listeners.push(Listener::new("d", "Listener D"));
+        let setups = [
+            ("bluez_output.AA.1", DeviceKind::Bluetooth, Some(150), 0u32),
+            ("bluez_output.BB.1", DeviceKind::Bluetooth, Some(150), 30),
+            ("alsa_output.usb-dac", DeviceKind::Wired, None, 20),
+            ("bluez_output.DD.1", DeviceKind::Bluetooth, Some(220), 45),
+        ];
+        let mut devices = Vec::new();
+        for (index, (sink, kind, link, delay)) in setups.iter().enumerate() {
+            profile.listeners[index].device = Some((*sink).to_string());
+            profile.listeners[index].delay_ms = *delay;
+            devices.push(test_device(sink, *kind, *link));
+        }
+        // Slowest path: 220 ms Bluetooth link + 45 ms Duet sync delay.
+        assert_eq!(recommended_audio_delay_ms(&profile, &devices), Some(265));
     }
 
     #[test]

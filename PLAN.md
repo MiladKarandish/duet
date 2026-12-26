@@ -1,7 +1,8 @@
 # Duet — design & plan
 
-> Movie nights for two on Linux. One PC, two pairs of headphones, separate
-> volume, properly in sync, and a UI that feels at home on the desktop.
+> Movie nights for two — or up to four — on Linux. One PC, one pair of
+> headphones per person, separate volume, properly in sync, and a UI that feels
+> at home on the desktop.
 
 This document is the working plan for **Duet**. It describes the problem, the
 audio architecture we verified on real hardware, the UX we are aiming for, and
@@ -104,7 +105,7 @@ stays device-agnostic.
 | Stream adoption | `pactl move-sink-input` for streams currently playing → `duet_mix`; on stop move streams still on `duet_mix` back to the restored default | |
 | Per-listener delay | `pw-loopback --delay` (float seconds), 0–600 ms in UI | Changing delay restarts only that listener's loopback (~100 ms gap). |
 | Health | Worker tick (~1.5 s) verifies devices, loopback process alive, playback stream present on the right sink | Auto-respawn when a headphone reconnects; UI shows "waiting for …". |
-| Test tone | Generated WAV played with `pw-play --target duet_mix` | Identical clicks through both paths — tune relative delay by ear. |
+| Test tone | Generated WAV played with `pw-play --target duet_mix` | Identical clicks through every path — tune relative delay by ear. |
 | Stale cleanup | Find loopback processes by `--name duet_*`, destroy `duet_mix`, move orphaned streams | `duet stop`, or automatically on next start. |
 
 ### Why not `module-combine-sink` / `combine-stream` for the core?
@@ -117,8 +118,8 @@ stays device-agnostic.
 ### Sync model
 
 - **Relative sync (headphone vs. headphone):** the faster path gets a delay so
-  both listeners hear the same sample at the same time. Test tone + per-listener
-  Delay slider. Calibration persists per profile.
+  every listener hears the same sample at the same time. Test tone +
+  per-listener Delay slider. Calibration persists per profile.
 - **Absolute A/V sync (Bluetooth paths are late vs. video):** PipeWire can only
   add delay, not remove it. Duet reads the transport latency headsets report
   over BlueZ (AVDTP `Delay`, via `busctl`), adds each listener's sync delay,
@@ -156,7 +157,10 @@ stays device-agnostic.
 }
 ```
 
-- The engine supports N listeners; UI ships with two focused cards.
+- The engine supports N listeners; the UI supports up to four listeners per
+  profile, in a responsive 2×2 grid with **Add listener** and a per-card remove
+  button (auto-picks a spare connected Bluetooth headphone; changes apply live
+  and persist in the profile).
 - Profiles are copy-on-write: edits are saved immediately (debounced), switching
   profiles while running reconciles devices/volumes/delays live.
 - A listener's device is stored by PipeWire sink name; if disconnected the
@@ -171,9 +175,9 @@ A single calm window, native GNOME look:
 
 - **Header / hero:** app name, profile picker, and one big primary action:
   `Start Movie Night` ↔ `End Movie Night` (suggested-action / destructive
-  style) with a live status line ("Both headphones ready" / "Waiting for
+  style) with a live status line ("All headphones ready" / "Waiting for
   Life Note 3i…").
-- **Listener cards** (two side by side, responsive):
+- **Listener cards** (up to four, two columns per row, responsive):
   - identity dot + editable name,
   - device dropdown (all real outputs; Bluetooth devices labelled with icon
     and codec badge),
@@ -381,6 +385,16 @@ Life Note 3i path compensates for the LDAC headset arriving later.
       crate dependencies (QR encoder is in `src/qr.rs`).
 - [ ] Per-listener parametric EQ — considered and intentionally skipped;
       generic EQ apps already cover it. Focus stays on Duet-specific features.
+- [x] Up to four listeners: **Add listener** in the Listeners header and a
+      remove icon per card (hidden when only one listener remains). Cards use
+      the next free A–D letter/color, a responsive 2×2 grid, and persist in
+      the profile. Adding while a session runs creates that listener's loopback
+      immediately and auto-assigns a spare connected Bluetooth headphone;
+      removing stops only that loopback. Start/card/test-tone/remote/lip-sync
+      paths are multi-listener aware; copy no longer says "both". Tests cover
+      4 independent live paths, live add/remove with persistence and device
+      reassignment, the 4-listener limit, last-listener protection, and the
+      slowest-of-4 lip-sync recommendation.
 - [ ] Tray icon, systemd user service, desktop-global shortcuts (in-app
       shortcuts are done)
 - [ ] Cross-PC "second listener over Wi-Fi" (Snapcast integration)
@@ -397,6 +411,14 @@ drove volume 70→42, mute on/off and sync delay 0→30 ms through the HTTP API,
 confirmed the loopback restarted with `--delay=0.030`, and confirmed the state
 round-trip. The mobile page was then exercised in headless Chrome at phone
 size (buttons, mute and slider update the live engine; visuals checked).
+
+Multi-listener support was verified with the mock audio backend (4 paths with
+independent volumes/mutes/delays, resync, live add/remove, 4-listener cap) and
+in an isolated `--demo` window (2- and 4-card 2×2 layouts); 93 unit tests pass.
+Real 3–4 headset testing is limited by hardware: the test machine has one
+Bluetooth adapter, and 3–4 simultaneous A2DP links on one adapter are not a
+supported/stable configuration (see README hardware note); wired outputs can
+fill those slots.
 
 Pause/resume was verified separately: a temporary MPRIS `Playing` player on
 the session bus was discovered as `Fake Cinema Player`, paused and resumed by

@@ -12,7 +12,7 @@
 //!   embedded (no external assets) and only calls same-origin JSON endpoints.
 //! - **Own controls only.** A token identifies one listener and can change
 //!   only that listener's volume, mute and delay. Pause/resume is the one
-//!   shared action (both phones operate the same playing media) and there is
+//!   shared action (every listener's phone controls the same playing media) and there is
 //!   no API for changing devices, profiles or master volume.
 
 use std::collections::HashMap;

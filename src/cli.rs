@@ -332,7 +332,7 @@ pub fn cmd_lip_sync() -> Result<()> {
     println!();
     println!("  Duet can only add delay; the player must advance the audio to match the picture.");
     println!("  Use `duet tone` (or the Test tone button) and the per-listener Sync delay to");
-    println!("  line the two headphones up with each other.");
+    println!("  line all the headphones up with each other.");
     Ok(())
 }
 

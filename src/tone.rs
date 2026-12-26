@@ -13,7 +13,7 @@ pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u16 = 2;
 pub const BITS_PER_SAMPLE: u16 = 16;
 
-/// A short, identical beep repeated four times. Both listeners receive the
+/// A short, identical beep repeated four times. Every listener receives the
 /// same train through their own path; whichever headset plays early can be
 /// delayed until all four ticks land together.
 const TONE_DURATION_S: f64 = 3.0;

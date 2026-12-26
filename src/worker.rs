@@ -25,6 +25,8 @@ pub enum EngineCommand {
     SetMuted { id: String, muted: bool },
     SetDelay { id: String, delay_ms: u32 },
     RenameListener { id: String, name: String },
+    AddListener,
+    RemoveListener { id: String },
     SetMasterVolume { volume: u8 },
     SetProfile { id: String },
     AddProfile { name: String },
@@ -60,6 +62,19 @@ pub fn handle_command(engine: &mut Engine, command: EngineCommand) {
         EngineCommand::SetMuted { id, muted } => engine.set_listener_muted(&id, muted),
         EngineCommand::SetDelay { id, delay_ms } => engine.set_listener_delay(&id, delay_ms),
         EngineCommand::RenameListener { id, name } => engine.rename_listener(&id, &name),
+        EngineCommand::AddListener => {
+            if !engine.add_listener() {
+                engine.report(format!(
+                    "This profile already has the maximum of {} listeners.",
+                    crate::model::MAX_LISTENERS
+                ));
+            }
+        }
+        EngineCommand::RemoveListener { id } => {
+            if !engine.remove_listener(&id) {
+                engine.report("At least one listener must remain in this profile.");
+            }
+        }
         EngineCommand::SetMasterVolume { volume } => engine.set_master_volume(volume),
         EngineCommand::SetProfile { id } => engine.set_profile(&id),
         EngineCommand::AddProfile { name } => {

@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/MiladKarandish/duet/actions/workflows/ci.yml/badge.svg)](https://github.com/MiladKarandish/duet/actions/workflows/ci.yml)
 
-**Movie nights for two on Linux.** One PC, two pairs of headphones, separate
-volume for each person, and in-sync playback — built natively on PipeWire with
-a calm GTK4 / libadwaita interface.
+**Movie nights for two — or up to four — on Linux.** One PC, one pair of
+headphones per person, separate volume for everyone, and in-sync playback —
+built natively on PipeWire with a calm GTK4 / libadwaita interface.
 
 <p align="center">
   <img src="screenshots/main.png" alt="Duet while a Movie Night session is running" width="820">
@@ -15,18 +15,23 @@ a calm GTK4 / libadwaita interface.
 - **One click to share audio** — a live "Duet Movie Night" virtual output that
   every app (browser, mpv, VLC, games) plays into. It becomes the default output
   while the session runs and disappears cleanly afterwards.
+- **Up to four listeners** — add or remove listener cards in the **Listeners**
+  header (A–D, arranged in a responsive 2×2 grid). Each card has its own
+  headphone, volume, mute, sync delay and phone-remote link; changes apply live
+  to a running session, and adding a listener auto-picks a spare connected
+  Bluetooth headphone when there is one.
 - **Separate volume & mute per listener** — each headset keeps its own level,
-  independent of the other listener and of the device volume. A master volume
-  (the virtual output) stays on your media keys, and the app follows changes made
+  independent of everyone else and of the device volume. A master volume (the
+  virtual output) stays on your media keys, and the app follows changes made
   with them.
 - **Per-listener sync delay** — compensate for one path running ahead (wired +
   Bluetooth, LDAC + SBC, …) with millisecond control and ±5 ms steppers.
-- **Test tone** — four identical ticks through both paths; raise the delay on
-  whichever headset sounds early until they land together.
+- **Test tone** — four identical ticks through every headphone path; raise the
+  delay on whichever headset sounds early until they land together.
 - **Quality at a glance** — active codec, Bluetooth profile, sample rate and
   connection state for each headset, with loud warnings for the things that
   quietly ruin movie nights: headset mode (HFP), a non-48 kHz rate, missing
-  headphones, or both listeners on the same device. Reported Bluetooth link
+  headphones, or multiple listeners on the same device. Reported Bluetooth link
   latency is shown on each card when the headset provides it.
 - **Lip-sync assistant** — reads the link latency Bluetooth headsets report to
   BlueZ (AVDTP `Delay`), recommends the exact player offset for the slowest
@@ -34,7 +39,7 @@ a calm GTK4 / libadwaita interface.
   `--audio-delay` already applied.
 - **Per-app routing** — **Playing Apps…** in the menu lists apps currently
   producing audio and lets you keep chosen ones out of Duet (they play directly
-  to your usual output) or send them back through both headphones. Rules are
+  to your usual output) or send them back through all headphones. Rules are
   saved in the profile and apply to new streams automatically.
 - **Phone remote** — **Phone Remote…** in the menu shows a private QR code for
   each listener. They scan it with a phone on the same Wi‑Fi (no app to
@@ -112,9 +117,12 @@ GitHub Release.
 
 ## Using Duet
 
-1. Connect both headphones (Bluetooth or wired). On a fresh profile Duet picks
+1. Connect your headphones (Bluetooth or wired). On a fresh profile Duet picks
    the connected Bluetooth outputs for you on the first start; you can change
-   each listener's headphone, name, volume, mute and delay at any time.
+   each listener's headphone, name, volume, mute and delay at any time. Use
+   press **Add listener** above the cards for a third or fourth person (up to
+   four). The trash icon on a card removes that listener; the last listener
+   cannot be removed, and the icon is hidden when only one is left.
 2. Press **Start Movie Night**. Duet creates the “Duet Movie Night” output,
    makes it the default sink, moves audio that is already playing to it, and
    starts one loopback per listener. If no assigned headphone is connected,
@@ -133,6 +141,27 @@ The header-bar menu holds **New / Rename / Delete Profile**, **Playing Apps…**
 **Phone Remote…**, **Re-sync Audio**, **Lip Sync…**, **About** and **Quit**.
 Closing the window (or `Ctrl+C` / `SIGTERM` in a terminal) always ends the
 session cleanly.
+
+### Three or four listeners
+
+- Press **+ Add listener** beside **Listeners** (up to four listeners per
+  profile). A new card gets the next letter/color; if an unused Bluetooth
+  headphone is already connected it is selected automatically, otherwise pick
+  one from the card's **Headphone** menu. New phones connect on the next start,
+  or right away if the session is already running.
+- Each card is independent: its own headphone, volume, mute, sync delay, test
+  delay and phone-remote link. Lip Sync and `duet status` include every
+  listener and pick the slowest path.
+- The trash icon on a card removes that listener from the profile (and stops
+  only its loopback if a session is running). The last listener cannot be
+  removed. All limits and rules are saved in the profile.
+- **Hardware reality check:** one Bluetooth adapter shares its radio airtime
+  between headsets. Two A2DP headsets are already a careful balance; **three or
+  four simultaneous Bluetooth headsets on a single adapter are usually not
+  stable** (dropouts/stutter), regardless of the app. For 3–4 listeners use
+  wired outputs (built-in analog, USB-C/USB DACs, HDMI) for some listeners, or
+  add a second Bluetooth adapter. Duet runs every path and tells you which one
+  is waiting or unhealthy; it cannot manufacture Bluetooth bandwidth.
 
 ### Bluetooth tips for a shared adapter
 
@@ -203,8 +232,8 @@ is needed.
    buttons). Changes apply immediately; if Movie Night is not running, they are
    saved in the profile for the next start.
 4. A **Playback** card at the top has a **Pause / Resume** button and shows
-   which player it found. Pause is shared: either phone pauses or resumes the
-   same movie for both listeners. Duet controls a movie launched from its
+   which player it found. Pause is shared: any listener's phone pauses or resumes the
+   same movie for everyone. Duet controls a movie launched from its
    **Lip Sync… → Open movie in mpv…** directly over mpv's private IPC socket;
    for other players it uses MPRIS (VLC, Firefox, Chrome/Chromium, Spotify,
    …). If no controllable player is playing or paused, the button is disabled
@@ -241,7 +270,7 @@ network and only enable the remote on networks you trust.
 
 Per-app routing lives in **Duet menu → Playing Apps…**: switch an app off to
 keep it out of the Duet mix (it plays directly to the output Duet took over);
-switch it on to send it through both headphones. The exclusions are stored in
+switch it on to send it through all headphones. The exclusions are stored in
 `excluded_apps` in the active profile.
 
 ## CLI

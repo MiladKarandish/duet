@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=Duet
-Comment=Movie nights for two — shared audio, separate volume, in sync
+Comment=Movie nights for two or more — shared audio, separate volume, in sync
 Exec=duet
 Icon=io.github.miladkarandish.Duet
 Terminal=false

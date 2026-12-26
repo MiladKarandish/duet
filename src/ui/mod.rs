@@ -21,6 +21,7 @@ use crate::config;
 use crate::demo;
 use crate::engine::{Engine, ListenerStatus, Snapshot};
 use crate::media::SystemMediaControl;
+use crate::model::MAX_LISTENERS;
 use crate::qr::{self, QrCode};
 use crate::remote::{RemoteLink, RemoteServer};
 use crate::runtime;
@@ -95,7 +96,9 @@ struct Widgets {
     master_value: gtk::Label,
     master_pending: Cell<Option<(u8, Instant)>>,
     master_debounce: Debounced<u8>,
-    cards: Vec<Rc<ListenerCard>>,
+    cards_grid: gtk::Grid,
+    cards: RefCell<Vec<Rc<ListenerCard>>>,
+    add_listener_button: gtk::Button,
     remote_menu_label: gtk::Label,
 }
 
@@ -263,17 +266,58 @@ impl App {
         // Notices and warnings.
         rebuild_notices(w, &snapshot);
 
-        // Listener cards (matched by stable listener id, not row position).
-        for card in &w.cards {
-            if let Some(view) = snapshot
-                .session
-                .listeners
-                .iter()
-                .find(|view| view.id == card.id())
-            {
-                card.update(view, &snapshot.devices);
+        // Listener cards: rebuild when listeners are added/removed or the
+        // profile changes shape, otherwise update the existing cards in place.
+        let listener_ids: Vec<&str> = snapshot
+            .profile
+            .listeners
+            .iter()
+            .map(|listener| listener.id.as_str())
+            .collect();
+        let needs_rebuild = {
+            let cards = w.cards.borrow();
+            cards.len() != listener_ids.len()
+                || cards
+                    .iter()
+                    .zip(listener_ids.iter())
+                    .any(|(card, id)| card.id() != *id)
+        };
+        if needs_rebuild {
+            while let Some(child) = w.cards_grid.first_child() {
+                w.cards_grid.remove(&child);
+            }
+            let mut cards = w.cards.borrow_mut();
+            cards.clear();
+            for (index, listener) in snapshot.profile.listeners.iter().enumerate() {
+                let card =
+                    ListenerCard::new(listener, index, &snapshot.devices, self.cmd_tx.clone());
+                w.cards_grid
+                    .attach(&card.root, (index % 2) as i32, (index / 2) as i32, 1, 1);
+                cards.push(card);
             }
         }
+        let can_remove = snapshot.profile.listeners.len() > 1;
+        {
+            let cards = w.cards.borrow();
+            for card in cards.iter() {
+                if let Some(view) = snapshot
+                    .session
+                    .listeners
+                    .iter()
+                    .find(|view| view.id == card.id())
+                {
+                    card.update(view, &snapshot.devices);
+                }
+                card.set_can_remove(can_remove);
+            }
+        }
+        let at_limit = snapshot.profile.listeners.len() >= MAX_LISTENERS;
+        w.add_listener_button.set_sensitive(!at_limit);
+        w.add_listener_button.set_tooltip_text(Some(if at_limit {
+            "This profile already has the maximum of 4 listeners"
+        } else {
+            "Add another headphone and listener"
+        }));
 
         *self.state.last.borrow_mut() = Some(snapshot);
     }
@@ -524,7 +568,7 @@ fn confirm(
 }
 
 const ABOUT_BODY: &str = "\
-Movie nights for two on Linux.
+Movie nights for two on Linux, with room for up to four listeners.
 
 One virtual output, one PipeWire loopback per listener, separate volume and delay for each headphone. No configuration files are edited; everything is put back when the session ends.
 
@@ -864,7 +908,7 @@ fn show_lip_sync_dialog(app: &Rc<App>) {
 }
 
 /// Per-app routing: list apps currently playing audio and let the user pick
-/// which ones go through the Duet mix (both headphones) and which bypass it.
+/// which ones go through the Duet mix (all headphones) and which bypass it.
 fn show_apps_dialog(app: &Rc<App>) {
     let Some(snapshot) = app.snapshot() else {
         return;
@@ -874,7 +918,7 @@ fn show_apps_dialog(app: &Rc<App>) {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
 
     let intro = gtk::Label::new(Some(
-        "Apps switched on play through Duet Movie Night on both headphones. Apps switched off bypass Duet and play directly to your usual output. The choice is saved in this profile.",
+        "Apps switched on play through Duet Movie Night on all headphones. Apps switched off bypass Duet and play directly to your usual output. The choice is saved in this profile.",
     ));
     intro.set_xalign(0.0);
     intro.set_wrap(true);
@@ -908,7 +952,7 @@ fn show_apps_dialog(app: &Rc<App>) {
             toggle.set_active(!app_stream.excluded);
             toggle.set_valign(gtk::Align::Center);
             toggle.set_tooltip_text(Some(
-                "On: play through both headphones. Off: bypass Duet and play directly.",
+                "On: play through all headphones. Off: bypass Duet and play directly.",
             ));
             let app_name = app_stream.app_name.clone();
             let app_for_toggle = Rc::clone(app);
@@ -1320,7 +1364,7 @@ fn build_app(
     tone_button.add_css_class("pill");
     tone_button.add_css_class("duet-secondary");
     tone_button.set_tooltip_text(Some(
-        "Play four identical ticks through both headphones to check their timing",
+        "Play four identical ticks through all headphones to check their timing",
     ));
     tone_button.set_sensitive(false);
 
@@ -1368,24 +1412,34 @@ fn build_app(
     let listeners_heading = gtk::Label::new(Some("Listeners"));
     listeners_heading.set_xalign(0.0);
     listeners_heading.set_hexpand(true);
+    listeners_heading.set_valign(gtk::Align::Center);
     listeners_heading.add_css_class("duet-heading");
 
     let listeners_hint = gtk::Label::new(Some("Each person sets their own volume and delay."));
     listeners_hint.add_css_class("duet-caption");
-    listeners_hint.set_valign(gtk::Align::End);
+    listeners_hint.set_valign(gtk::Align::Center);
+
+    let (add_listener_button, _add_listener_icon, _add_listener_label) =
+        icon_label_button("list-add-symbolic", "Add listener");
+    add_listener_button.add_css_class("duet-add-listener");
+    add_listener_button.set_valign(gtk::Align::Center);
+    add_listener_button.set_tooltip_text(Some("Add another headphone and listener"));
 
     let listeners_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     listeners_header.append(&listeners_heading);
     listeners_header.append(&listeners_hint);
+    listeners_header.append(&add_listener_button);
 
-    let cards_row = gtk::Box::new(gtk::Orientation::Horizontal, 18);
-    cards_row.set_homogeneous(true);
-    cards_row.set_valign(gtk::Align::Start);
+    let cards_grid = gtk::Grid::new();
+    cards_grid.set_column_homogeneous(true);
+    cards_grid.set_column_spacing(18);
+    cards_grid.set_row_spacing(18);
+    cards_grid.set_valign(gtk::Align::Start);
 
     let mut cards: Vec<Rc<ListenerCard>> = Vec::new();
     for (index, listener) in initial.profile.listeners.iter().enumerate() {
         let card = ListenerCard::new(listener, index, &initial.devices, cmd_tx.clone());
-        cards_row.append(&card.root);
+        cards_grid.attach(&card.root, (index % 2) as i32, (index / 2) as i32, 1, 1);
         cards.push(card);
     }
 
@@ -1404,7 +1458,7 @@ fn build_app(
     content.set_margin_end(22);
     content.append(&hero_card);
     content.append(&listeners_header);
-    content.append(&cards_row);
+    content.append(&cards_grid);
     content.append(&footer);
 
     let clamp = adw::Clamp::new();
@@ -1439,7 +1493,7 @@ fn build_app(
     ));
     let item_resync = menu_item("view-refresh-symbolic", "Re-sync Audio");
     item_resync.set_tooltip_text(Some(
-        "Restart both headphone audio paths (fixes stuck or drifting sound)",
+        "Restart every headphone audio path (fixes stuck or drifting sound)",
     ));
     let item_sync = menu_item("preferences-desktop-balance-symbolic", "Lip Sync…");
     let sep2 = gtk::Separator::new(gtk::Orientation::Horizontal);
@@ -1505,7 +1559,9 @@ fn build_app(
             master_value,
             master_pending: Cell::new(None),
             master_debounce,
-            cards,
+            cards_grid,
+            cards: RefCell::new(cards),
+            add_listener_button: add_listener_button.clone(),
             remote_menu_label,
         },
         state: UiState {
@@ -1531,6 +1587,12 @@ fn build_app(
         let app = Rc::clone(&app);
         tone_button.connect_clicked(move |_| {
             app.send(EngineCommand::PlayTestTone);
+        });
+    }
+    {
+        let app = Rc::clone(&app);
+        add_listener_button.connect_clicked(move |_| {
+            app.send(EngineCommand::AddListener);
         });
     }
     {

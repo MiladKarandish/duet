@@ -97,6 +97,7 @@ pub struct ListenerCard {
     delay_scale: gtk::Scale,
     delay_value: gtk::Label,
     status_label: gtk::Label,
+    remove_button: gtk::Button,
     updating: Cell<bool>,
     muted: Cell<bool>,
     pending_volume: Cell<Option<(u8, Instant)>>,
@@ -119,7 +120,12 @@ impl ListenerCard {
         let id = listener.id.clone();
 
         // --- header ---------------------------------------------------------
-        let avatar = gtk::Label::new(Some(&((b'A' + index as u8) as char).to_string()));
+        let avatar_text = if index < 26 {
+            ((b'A' + index as u8) as char).to_string()
+        } else {
+            (index + 1).to_string()
+        };
+        let avatar = gtk::Label::new(Some(&avatar_text));
         avatar.set_halign(gtk::Align::Center);
         avatar.set_valign(gtk::Align::Center);
         avatar.set_size_request(42, 42);
@@ -153,10 +159,19 @@ impl ListenerCard {
         status_label.set_max_width_chars(24);
         status_label.set_width_chars(6);
 
+        let remove_button = gtk::Button::from_icon_name("user-trash-symbolic");
+        remove_button.add_css_class("flat");
+        remove_button.add_css_class("circular");
+        remove_button.add_css_class("duet-card-remove");
+        remove_button.set_valign(gtk::Align::Center);
+        remove_button.set_tooltip_text(Some("Remove this listener"));
+        remove_button.set_visible(false);
+
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         header.append(&avatar);
         header.append(&name_entry);
         header.append(&status_label);
+        header.append(&remove_button);
 
         // --- headphone picker ----------------------------------------------
         let choices = build_choices(devices, listener.device.as_deref());
@@ -240,7 +255,7 @@ impl ListenerCard {
         delay_title.set_hexpand(true);
         delay_title.add_css_class("duet-small");
         delay_title.set_tooltip_text(Some(
-            "Adds delay to this headphone so both listeners hear the same moment",
+            "Adds delay to this headphone so everyone hears the same moment",
         ));
 
         let delay_value = gtk::Label::new(Some(&format!("{} ms", listener.delay_ms)));
@@ -277,8 +292,9 @@ impl ListenerCard {
         delay_controls.append(&delay_scale);
         delay_controls.append(&plus_button);
 
-        let delay_caption =
-            gtk::Label::new(Some("Adds delay to this headphone so both play in step."));
+        let delay_caption = gtk::Label::new(Some(
+            "Adds delay to this headphone so everyone plays in step.",
+        ));
         delay_caption.set_xalign(0.0);
         delay_caption.set_wrap(true);
         delay_caption.add_css_class("duet-caption");
@@ -336,6 +352,7 @@ impl ListenerCard {
             delay_scale: delay_scale.clone(),
             delay_value,
             status_label,
+            remove_button: remove_button.clone(),
             updating: Cell::new(false),
             muted: Cell::new(listener.muted),
             pending_volume: Cell::new(None),
@@ -345,6 +362,14 @@ impl ListenerCard {
         });
 
         // --- signals --------------------------------------------------------
+        {
+            let card = Rc::clone(&card);
+            remove_button.connect_clicked(move |_| {
+                let _ = card.cmd_tx.send(EngineCommand::RemoveListener {
+                    id: card.id.clone(),
+                });
+            });
+        }
         {
             let card = Rc::clone(&card);
             name_entry.connect_activate(move |entry| {
@@ -441,6 +466,13 @@ impl ListenerCard {
 
         card.refresh_mute_icon(listener.muted, listener.volume);
         card
+    }
+
+    /// Show the remove button only while there is more than one listener.
+    pub fn set_can_remove(&self, can_remove: bool) {
+        if self.remove_button.is_visible() != can_remove {
+            self.remove_button.set_visible(can_remove);
+        }
     }
 
     fn current_delay(&self) -> u32 {

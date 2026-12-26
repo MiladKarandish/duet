@@ -15,6 +15,7 @@ use crate::audio::{AudioBackend, LoopbackSpec, StreamInfo, MIX_SINK_DESCRIPTION,
 use crate::config;
 use crate::model::{
     AppConfig, DeviceInfo, DeviceKind, Listener, Profile, MAX_DELAY_MS, MAX_LIP_SYNC_TRIM_MS,
+    MAX_LISTENERS,
 };
 use crate::runtime::{self, SessionRecord};
 use crate::tone;
@@ -876,6 +877,73 @@ impl Engine {
         }
     }
 
+    /// Add another listener card to the active profile (up to
+    /// [`MAX_LISTENERS`]). The new listener gets the next free letter id/name
+    /// and, when a spare Bluetooth headphone is connected, is assigned to it
+    /// automatically. If a session is live its path is created on the next
+    /// reconcile; otherwise it waits for the next start.
+    pub fn add_listener(&mut self) -> bool {
+        if self.config.active_profile().listeners.len() >= MAX_LISTENERS {
+            return false;
+        }
+        // Refresh devices so a headphone connected since the last tick can be
+        // picked up for the new listener.
+        if let Ok(devices) = self.backend.list_devices() {
+            self.devices = devices;
+        }
+        let assigned: Vec<String> = self
+            .config
+            .active_profile()
+            .listeners
+            .iter()
+            .filter_map(|listener| listener.device.clone())
+            .collect();
+        let auto_device = self
+            .devices
+            .iter()
+            .find(|device| {
+                device.kind == DeviceKind::Bluetooth && !assigned.contains(&device.sink_name)
+            })
+            .map(|device| device.sink_name.clone());
+
+        let profile = self.config.active_profile_mut();
+        let id = next_listener_id(&profile.listeners);
+        let index = profile.listeners.len();
+        let default_name = if id.len() == 1 && id.as_bytes()[0].is_ascii_lowercase() {
+            format!("Listener {}", id.to_ascii_uppercase())
+        } else {
+            format!("Listener {}", index + 1)
+        };
+        let mut listener = Listener::new(&id, &default_name);
+        listener.device = auto_device;
+        profile.listeners.push(listener);
+        self.after_change();
+        true
+    }
+
+    /// Remove a listener from the active profile. At least one listener must
+    /// remain. If a session is live, that listener's loopback is stopped
+    /// immediately and the session keeps running for everyone else.
+    pub fn remove_listener(&mut self, id: &str) -> bool {
+        if self.config.active_profile().listeners.len() <= 1 {
+            return false;
+        }
+        let listeners = &mut self.config.active_profile_mut().listeners;
+        let Some(index) = listeners.iter().position(|listener| listener.id == id) else {
+            return false;
+        };
+        listeners.remove(index);
+
+        if let Some(session) = self.session.as_mut() {
+            if let Some(state) = session.listeners.remove(id) {
+                let name = state.loopback_name.unwrap_or_else(|| format!("duet_{id}"));
+                let _ = self.backend.stop_loopback(&name);
+            }
+        }
+        self.after_change();
+        true
+    }
+
     pub fn set_master_volume(&mut self, volume: u8) {
         let volume = volume.min(100);
         if self.config.active_profile().master_volume == volume {
@@ -987,7 +1055,7 @@ impl Engine {
 
     /// Include or exclude an application (by PipeWire application name) from
     /// the Duet mix. Excluded apps play directly to the output Duet took over
-    /// instead of through both headphones. The rule is saved in the profile
+    /// instead of through all headphones. The rule is saved in the profile
     /// and applied to currently playing streams immediately.
     pub fn set_app_included(&mut self, app_name: &str, included: bool) {
         let app = app_name.trim();
@@ -1119,6 +1187,25 @@ pub fn stop_external(
         Err(err) => notes.push(format!("cleanup warning: {err:#}")),
     }
     Ok(notes)
+}
+
+/// Next free short listener id: `c`, `d`, … after the built-in `a`/`b`,
+/// falling back to `l<n>` when all single letters are taken.
+fn next_listener_id(listeners: &[Listener]) -> String {
+    for letter in b'a'..=b'z' {
+        let candidate = (letter as char).to_string();
+        if !listeners.iter().any(|listener| listener.id == candidate) {
+            return candidate;
+        }
+    }
+    let mut number = listeners.len() + 1;
+    loop {
+        let candidate = format!("l{number}");
+        if !listeners.iter().any(|listener| listener.id == candidate) {
+            return candidate;
+        }
+        number += 1;
+    }
 }
 
 /// Pick a sensible fallback default output: prefer wired analog audio, then
@@ -1429,6 +1516,22 @@ mod tests {
                 transport_delay_ms: None,
             },
         ]
+    }
+
+    /// Two built-in Bluetooth headphones plus two more simulated headsets
+    /// (and the wired analog output) for multi-listener tests.
+    fn four_listener_devices() -> Vec<DeviceInfo> {
+        let mut devices = two_bt_devices();
+        for (address, description) in [("CC", "Soundcore Q30"), ("DD", "Soundcore Life Q20")] {
+            let mut device = devices[0].clone();
+            device.sink_name = format!("bluez_output.{address}.1");
+            device.description = description.to_string();
+            device.address = Some(address.to_string());
+            device.card_name = Some(format!("bluez_card.{address}"));
+            device.is_default = false;
+            devices.push(device);
+        }
+        devices
     }
 
     struct Fixture {
@@ -2154,6 +2257,192 @@ mod tests {
             "other apps are adopted as usual"
         );
         engine.stop().unwrap();
+    }
+
+    #[test]
+    fn four_listeners_run_independently_and_stop_cleanly() {
+        let backend = MockBackend::new(four_listener_devices());
+        let mock = backend.handle();
+        let mut config = AppConfig::default();
+        {
+            let profile = config.active_profile_mut();
+            profile.listeners[0].device = Some("bluez_output.AA.1".into());
+            profile.listeners[0].volume = 70;
+            profile.listeners[1].device = Some("bluez_output.BB.1".into());
+            profile.listeners[1].volume = 60;
+            profile.listeners[1].delay_ms = 20;
+            for (id, name, sink, volume, delay) in [
+                ("c", "Listener C", "bluez_output.CC.1", 50, 40),
+                ("d", "Listener D", "bluez_output.DD.1", 40, 60),
+            ] {
+                let mut listener = Listener::new(id, name);
+                listener.device = Some(sink.into());
+                listener.volume = volume;
+                listener.delay_ms = delay;
+                profile.listeners.push(listener);
+            }
+        }
+        let mut engine = Engine::new(Box::new(backend), config, None, None);
+        engine.tick();
+        engine.start().unwrap();
+        engine.tick();
+
+        let snapshot = engine.snapshot();
+        assert_eq!(snapshot.profile.listeners.len(), 4);
+        assert_eq!(snapshot.session.listeners.len(), 4);
+        assert!(snapshot.all_listeners_active());
+        assert_eq!(mock.loopbacks().len(), 4);
+        for (loopback, volume, delay) in [
+            ("duet_a", 70u8, 0u32),
+            ("duet_b", 60, 20),
+            ("duet_c", 50, 40),
+            ("duet_d", 40, 60),
+        ] {
+            let spec = mock.loopbacks().get(loopback).unwrap().clone();
+            assert_eq!(spec.delay_ms, delay);
+            assert_eq!(
+                mock.duet_stream(loopback).unwrap().volume,
+                Some(volume),
+                "{loopback} volume"
+            );
+        }
+
+        // Live control still targets exactly one of the four paths.
+        engine.set_listener_volume("c", 33);
+        engine.set_listener_muted("d", true);
+        assert_eq!(mock.duet_stream("duet_c").unwrap().volume, Some(33));
+        assert_eq!(mock.duet_stream("duet_a").unwrap().volume, Some(70));
+        assert!(mock.duet_stream("duet_d").unwrap().muted);
+        assert!(!mock.duet_stream("duet_a").unwrap().muted);
+
+        engine.resync().unwrap();
+        engine.tick();
+        assert!(engine.snapshot().all_listeners_active());
+        assert_eq!(mock.loopbacks().len(), 4);
+        assert_eq!(mock.duet_stream("duet_c").unwrap().volume, Some(33));
+        assert!(mock.duet_stream("duet_d").unwrap().muted);
+
+        engine.stop().unwrap();
+        assert!(mock.loopbacks().is_empty());
+        assert!(!engine.snapshot().session.running);
+    }
+
+    #[test]
+    fn add_and_remove_listeners_live_up_to_the_limit() {
+        let tag = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(format!("duet-engine-test-{tag}"));
+        let config_path = dir.join("config.json");
+        let runtime_path = dir.join("session.json");
+        let backend = MockBackend::new(four_listener_devices());
+        let mock = backend.handle();
+        let mut config = AppConfig::default();
+        {
+            let profile = config.active_profile_mut();
+            profile.listeners[0].device = Some("bluez_output.AA.1".into());
+            profile.listeners[1].device = Some("bluez_output.BB.1".into());
+        }
+        let mut engine = Engine::new(
+            Box::new(backend),
+            config,
+            Some(config_path.clone()),
+            Some(runtime_path),
+        );
+        engine.tick();
+        engine.start().unwrap();
+        engine.tick();
+        assert_eq!(mock.loopbacks().len(), 2);
+
+        // Adding while live auto-picks the next spare connected Bluetooth
+        // headphone and starts its path immediately.
+        assert!(engine.add_listener());
+        let snapshot = engine.snapshot();
+        let c = snapshot
+            .profile
+            .listeners
+            .iter()
+            .find(|listener| listener.id == "c")
+            .unwrap();
+        assert_eq!(c.name, "Listener C");
+        assert_eq!(c.device.as_deref(), Some("bluez_output.CC.1"));
+        assert!(snapshot
+            .session
+            .listeners
+            .iter()
+            .find(|view| view.id == "c")
+            .unwrap()
+            .status
+            .is_active());
+        assert!(mock.loopbacks().contains_key("duet_c"));
+
+        assert!(engine.add_listener());
+        let saved = config::load_from(&config_path).unwrap();
+        assert_eq!(saved.active_profile().listeners.len(), MAX_LISTENERS);
+        assert_eq!(
+            saved.active_profile().listeners[3].device.as_deref(),
+            Some("bluez_output.DD.1")
+        );
+        assert_eq!(mock.loopbacks().len(), 4);
+        // The UI/engine limit is four.
+        assert!(!engine.add_listener());
+
+        // Removing a live listener stops only that path and persists.
+        assert!(engine.remove_listener("c"));
+        assert!(!mock.loopbacks().contains_key("duet_c"));
+        assert!(mock.loopbacks().contains_key("duet_a"));
+        assert!(mock.loopbacks().contains_key("duet_b"));
+        assert!(mock.loopbacks().contains_key("duet_d"));
+        let saved = config::load_from(&config_path).unwrap();
+        assert_eq!(
+            saved
+                .active_profile()
+                .listeners
+                .iter()
+                .map(|listener| listener.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b", "d"]
+        );
+        assert!(!engine
+            .snapshot()
+            .session
+            .listeners
+            .iter()
+            .any(|view| view.id == "c"));
+
+        // Re-adding reuses the freed letter/id, name and spare headphone.
+        assert!(engine.add_listener());
+        let snapshot = engine.snapshot();
+        let readded = snapshot
+            .profile
+            .listeners
+            .iter()
+            .find(|listener| listener.id == "c")
+            .unwrap();
+        assert_eq!(readded.name, "Listener C");
+        assert_eq!(readded.device.as_deref(), Some("bluez_output.CC.1"));
+        assert!(mock.loopbacks().contains_key("duet_c"));
+        assert!(!engine.add_listener());
+
+        assert!(engine.remove_listener("b"));
+        assert!(engine.remove_listener("d"));
+        assert!(engine.remove_listener("a"));
+        // Only the readded listener c remains; the last one is protected.
+        let remaining = engine.snapshot();
+        assert_eq!(remaining.profile.listeners.len(), 1);
+        assert_eq!(remaining.profile.listeners[0].id, "c");
+        assert!(!engine.remove_listener("c"));
+        assert_eq!(engine.snapshot().profile.listeners.len(), 1);
+        assert_eq!(mock.loopbacks().len(), 1);
+        assert!(mock.loopbacks().contains_key("duet_c"));
+
+        engine.stop().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
