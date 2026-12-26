@@ -973,6 +973,10 @@ mod tests {
         let (status, head, body) = http(addr, "GET", "/", None, b"");
         assert_eq!(status, 200);
         assert!(head.contains("text/html"));
+        assert!(head.contains("Content-Security-Policy: default-src 'none'"));
+        assert!(head.contains("Cache-Control: no-store"));
+        assert!(head.contains("X-Content-Type-Options: nosniff"));
+        assert!(head.contains("Referrer-Policy: no-referrer"));
         assert!(body.contains("Duet Remote"));
         let (status, _head, body) = http(addr, "GET", &format!("/r/{token_a}"), None, b"");
         assert_eq!(status, 200);
@@ -1210,6 +1214,85 @@ mod tests {
             response.starts_with("HTTP/1.1 411 "),
             "response was: {response}"
         );
+
+        // Oversized headers are refused before the end of the header block.
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let request = format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: {}\r\n\r\n",
+            "a".repeat(MAX_HEADER_BYTES)
+        );
+        let _ = stream.write_all(request.as_bytes());
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 431 "),
+            "response was: {response}"
+        );
+    }
+
+    #[test]
+    fn pages_never_embed_tokens_or_listener_names_and_names_are_json_escaped() {
+        let mut snapshot = test_snapshot(true, 10, 20);
+        let hostile = "<script>alert('x')</script> & \"quoted\"";
+        snapshot.profile.listeners[0].name = hostile.to_string();
+        snapshot.session.listeners[0].name = hostile.to_string();
+        let (tx, _rx) = mpsc::channel();
+        let server = RemoteServer::start_on(tx, &snapshot, "127.0.0.1:0", "127.0.0.1").unwrap();
+        let links = server.links();
+        assert_eq!(links[0].listener_name, hostile);
+        let token = links[0].url.rsplit('/').next().unwrap().to_string();
+        let addr = server_addr(&links);
+
+        let (status, _, body) = http(addr, "GET", &format!("/r/{token}"), None, b"");
+        assert_eq!(status, 200);
+        assert!(
+            !body.contains(&token),
+            "token must not be embedded in the page"
+        );
+        assert!(
+            !body.contains(hostile),
+            "names must not be embedded in the page"
+        );
+        assert!(!body.contains("<script>alert"));
+        // Dynamic values are rendered with textContent, never as HTML.
+        assert!(body.contains("textContent"));
+        assert!(!body.contains("innerHTML"));
+
+        let (status, _, body) = http(addr, "GET", &format!("/api/{token}/state"), None, b"");
+        assert_eq!(status, 200);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["name"], hostile);
+    }
+
+    #[test]
+    fn handles_concurrent_state_requests_for_both_listeners() {
+        let (server, _rx) = test_server(true);
+        let links = server.links();
+        let addr = server_addr(&links);
+        let tokens: Vec<String> = links
+            .iter()
+            .map(|link| link.url.rsplit('/').next().unwrap().to_string())
+            .collect();
+        let workers: Vec<_> = (0..8)
+            .map(|worker| {
+                let token = tokens[worker % 2].clone();
+                thread::spawn(move || {
+                    for _ in 0..6 {
+                        let (status, _, body) =
+                            http(addr, "GET", &format!("/api/{token}/state"), None, b"");
+                        assert_eq!(status, 200);
+                        let state: Value = serde_json::from_str(&body).unwrap();
+                        assert!(state["name"] == "Milad" || state["name"] == "Sara");
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
     }
 
     #[test]

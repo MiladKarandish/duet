@@ -208,7 +208,8 @@ when you switch it on. It binds an ephemeral port on this computer, serves an
 embedded mobile page (no external assets), and talks only to the engine's
 command queue. Each listener's link carries a fresh random 128-bit token made
 when you enable the remote; tokens are replaced on every enable and never
-written to disk. The phone must be on the same Wi‑Fi/Ethernet network and the
+written to disk. Because the port and tokens are new each time, phone links
+change every time you switch the remote off and on again — just re-scan. The phone must be on the same Wi‑Fi/Ethernet network and the
 router must allow devices to talk to each other (guest networks / AP isolation
 can block this). Links use plain HTTP on your local network, so treat them as
 private to that network and only enable the remote on networks you trust.

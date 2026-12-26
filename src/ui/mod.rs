@@ -1188,7 +1188,7 @@ fn show_remote_dialog(app: &Rc<App>) {
     content.append(&links_box);
 
     let footer = gtk::Label::new(Some(
-        "Only devices on this Wi‑Fi with a listener's link can change that listener's volume and delay. Turn the remote off or quit Duet to revoke access.",
+        "Only devices on this Wi‑Fi with a listener's link can change that listener's volume, mute and delay. Turn the remote off or quit Duet to revoke access.",
     ));
     footer.set_xalign(0.0);
     footer.set_wrap(true);
@@ -1433,7 +1433,7 @@ fn build_app(
     ));
     let (item_remote, remote_menu_label) = menu_item_with_label("phone-symbolic", "Phone Remote…");
     item_remote.set_tooltip_text(Some(
-        "Let each listener control their own volume and delay from a phone",
+        "Let each listener control their own volume, mute and delay from a phone",
     ));
     let item_resync = menu_item("view-refresh-symbolic", "Re-sync Audio");
     item_resync.set_tooltip_text(Some(

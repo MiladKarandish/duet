@@ -159,11 +159,11 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   </div>
 
   <section class="hello">
-    <p class="eyebrow" id="profile">Duet Movie Night</p>
+    <p class="eyebrow" id="profile">Duet</p>
     <h1 id="name">Listener</h1>
     <p class="status" id="status" data-active="false">Loading…</p>
     <div class="note" id="offline-note" hidden>
-      Movie Night isn't running right now. Changes are saved in your profile and apply the next time it starts.
+      A session isn't running right now. Changes are saved in your profile and apply the next time it starts.
     </div>
   </section>
 
@@ -229,6 +229,8 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   let pendingMuteAt = 0;
   let volumeTimer = null;
   let volumeQueued = null;
+  let delayTimer = null;
+  let delayQueued = null;
   let pollTimer = null;
 
   function draw() {
@@ -247,7 +249,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     if (state) {
       el.name.textContent = state.name || 'Listener';
       el.profile.textContent = state.profile || 'Duet';
-      el.status.textContent = state.running ? (state.status || 'Ready') : 'Movie Night is off';
+      el.status.textContent = state.running ? (state.status || 'Ready') : ((state.profile || 'Movie Night') + ' is off');
       el.status.dataset.active = (state.running && state.active) ? 'true' : 'false';
       el.offlineNote.hidden = !!state.running;
       const max = Number(state.delay_max_ms) || 600;
@@ -324,10 +326,34 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     send('/delay', { delay_ms: value });
   }
 
-  function applyDelayValue(value) {
+  function flushDelay() {
+    if (delayTimer !== null) {
+      clearTimeout(delayTimer);
+      delayTimer = null;
+    }
+    if (delayQueued !== null) {
+      const value = delayQueued;
+      delayQueued = null;
+      sendDelay(value);
+    }
+  }
+
+  // Each delay change restarts the listener's audio path, so rapid taps are
+  // coalesced into one command after a short pause (the desktop UI does the
+  // same). Releasing the slider sends immediately.
+  function applyDelayValue(value, immediate = false) {
     const next = Math.max(0, Math.min(delayMax, Math.round(value / 5) * 5));
     el.delay.value = String(next);
-    sendDelay(next);
+    pendingDelay = next;
+    pendingDelayAt = performance.now();
+    draw();
+    delayQueued = next;
+    if (delayTimer !== null) clearTimeout(delayTimer);
+    if (immediate) {
+      flushDelay();
+    } else {
+      delayTimer = setTimeout(flushDelay, 160);
+    }
   }
 
   el.delay.addEventListener('input', () => {
@@ -339,7 +365,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   });
   el.delay.addEventListener('change', () => {
     editingDelay = false;
-    applyDelayValue(Number(el.delay.value));
+    applyDelayValue(Number(el.delay.value), true);
   });
   el.delayMinus.addEventListener('click', () => {
     const current = pendingDelay !== null ? pendingDelay : (state ? state.delay_ms : Number(el.delay.value));
