@@ -256,6 +256,7 @@ Dependencies kept lean and deliberate: `serde`, `serde_json`, `clap`,
 - [x] `SessionEngine`: start/stop, per-listener reconcile, delay updates,
       health/reconnect, PipeWire-restart recovery, profile switching while live
 - [x] Auto-assign connected Bluetooth outputs on a fresh profile at first start
+      (wired outputs are never auto-picked, to avoid starting on speakers)
 - [x] Test tone generator + `pw-play`
 - [x] `doctor`, `devices`, `status`, `tone`, `start --headless`, `stop`
 - [x] Real-PipeWire smoke script (`scripts/smoke-test.sh`) — passing

@@ -462,9 +462,11 @@ impl Engine {
     }
 
     /// On a fresh profile with no headphone chosen yet, pick the connected
-    /// Bluetooth outputs first (then built-in analog audio) so the first click
-    /// on "Start Movie Night" just works. Only applies when every listener is
-    /// unassigned, never overriding a deliberate choice.
+    /// Bluetooth outputs so the first click on "Start Movie Night" just works.
+    /// Wired outputs are never auto-picked: an ALSA "analog" sink may be a
+    /// speaker, and nobody wants the movie to start blasting from the desk.
+    /// Only applies when every listener is unassigned, never overriding a
+    /// deliberate choice.
     fn auto_assign_initial_devices(&mut self) {
         if !self
             .config
@@ -480,15 +482,6 @@ impl Engine {
             .devices
             .iter()
             .filter(|d| d.kind == DeviceKind::Bluetooth)
-        {
-            if !candidates.contains(&device.sink_name) {
-                candidates.push(device.sink_name.clone());
-            }
-        }
-        for device in self
-            .devices
-            .iter()
-            .filter(|d| d.kind == DeviceKind::Wired && d.sink_name.contains("analog"))
         {
             if !candidates.contains(&device.sink_name) {
                 candidates.push(device.sink_name.clone());
@@ -1561,6 +1554,26 @@ mod tests {
             f.mock.stream(playing).unwrap().sink_name.as_deref(),
             Some("alsa_output.builtin.analog-stereo")
         );
+    }
+
+    #[test]
+    fn fresh_profile_never_auto_assigns_wired_speakers() {
+        // Only a built-in analog output is available: nothing should be picked
+        // automatically, and a session started anyway stays silent.
+        let backend = MockBackend::new(vec![two_bt_devices().remove(2)]);
+        let mock = backend.handle();
+        let mut engine = Engine::new(Box::new(backend), AppConfig::default(), None, None);
+        engine.tick();
+        engine.start().unwrap();
+        engine.tick();
+        let snap = engine.snapshot();
+        assert!(snap.profile.listeners.iter().all(|l| l.device.is_none()));
+        assert_eq!(mock.loopbacks().len(), 0);
+        assert!(snap
+            .warnings
+            .iter()
+            .any(|w| w.contains("has no headphone assigned")));
+        engine.stop().unwrap();
     }
 
     #[test]
