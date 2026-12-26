@@ -284,14 +284,23 @@ Dependencies kept lean and deliberate: `serde`, `serde_json`, `clap`,
 **Verification note.** The full session graph, per-stream volumes, delay,
 default switch/restore, stream adoption, graceful stop, busy-owner stop, crash
 recovery and test-tone playback were exercised against real PipeWire 1.6.2 /
-WirePlumber 0.5.13 using the built-in analog output + HDMI output, and with
-the real **Soundcore Space One** over Bluetooth (LDAC, A2DP, 48 kHz): its
-loopback linked, UI showed the live codec pills, and the previous default
-output was restored on stop. The **Life Note 3i** did not connect during
-testing, so the simultaneous two-headset Bluetooth case (LDAC + SBC on the
-shared adapter) still needs one live confirmation when both headphones are
-powered on — the engine logic for two paths is the same as in the wired tests
-and the mock suite.
+WirePlumber 0.5.13 using wired outputs, and with **both real Soundcore
+headphones over Bluetooth at once**:
+
+- fresh profile auto-assigned Space One → listener A and Life Note 3i →
+  listener B;
+- both loopbacks went live with independent 40% stream volumes, the 3 s test
+  tone played through the mix sink, and both headsets stayed connected with
+  stable loopback processes over a 10 s session;
+- Space One negotiated LDAC / 48 kHz / A2DP and Life Note 3i negotiated
+  AAC / 48 kHz / A2DP (re-paired once to replace a stale link key); the UI
+  showed both codec pill rows live;
+- ending the session restored the default output with no leftover sink,
+  streams or processes.
+
+The engine logic for two paths is also covered by the mock suite; wired
+outputs, Bluetooth/wired mixes and disconnect/reconnect were verified in
+earlier runs.
 
 ### Phase 3 — Sync assistant (v0.2) — next
 - [ ] Lip-sync calibration dialog (flash & click, measured latency)
