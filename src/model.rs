@@ -199,6 +199,11 @@ pub struct Profile {
     /// Volume of the shared mix sink (the "master" volume), 0–100.
     #[serde(default = "default_master_volume")]
     pub master_volume: u8,
+    /// Extra lip-sync fine tuning in milliseconds added to the recommended
+    /// player advance. Positive advances audio further (earlier); negative
+    /// delays it. Clamped to ±[`MAX_LIP_SYNC_TRIM_MS`].
+    #[serde(default)]
+    pub lip_sync_trim_ms: i32,
 }
 
 fn default_true() -> bool {
@@ -222,11 +227,15 @@ impl Profile {
             listeners: default_listeners(),
             use_as_default_sink: true,
             master_volume: 100,
+            lip_sync_trim_ms: 0,
         }
     }
 
     pub fn clamp_values(&mut self) {
         self.master_volume = self.master_volume.min(100);
+        self.lip_sync_trim_ms = self
+            .lip_sync_trim_ms
+            .clamp(-MAX_LIP_SYNC_TRIM_MS, MAX_LIP_SYNC_TRIM_MS);
         for listener in &mut self.listeners {
             listener.clamp_values();
         }
@@ -398,6 +407,9 @@ fn sanitize_id(id: &str) -> String {
 /// transport delay for a connected Bluetooth output.
 pub const ASSUMED_BLUETOOTH_DELAY_MS: u32 = 150;
 
+/// Largest extra lip-sync fine tuning a profile can store (milliseconds).
+pub const MAX_LIP_SYNC_TRIM_MS: i32 = 1000;
+
 /// Link latency to use for lip-sync math: reported value when known, 150 ms
 /// for Bluetooth devices without a report, 0 ms for wired outputs.
 pub fn listener_link_delay_ms(device: &DeviceInfo) -> u32 {
@@ -429,6 +441,34 @@ pub fn recommended_audio_delay_ms(profile: &Profile, devices: &[DeviceInfo]) -> 
         slowest = Some(slowest.map_or(total, |current| current.max(total)));
     }
     slowest
+}
+
+/// Effective player-side audio advance in milliseconds: the slowest path's
+/// recommended latency plus the profile's stored fine tuning. May be negative
+/// when the user chose to delay audio relative to the picture.
+pub fn player_advance_ms(profile: &Profile, devices: &[DeviceInfo]) -> Option<i64> {
+    recommended_audio_delay_ms(profile, devices)
+        .map(|recommended| recommended as i64 + profile.lip_sync_trim_ms as i64)
+}
+
+/// mpv `--audio-delay=<seconds>` argument for an audio advance in
+/// milliseconds. mpv uses negative values to advance audio.
+pub fn mpv_audio_delay_arg(advance_ms: i64) -> String {
+    let seconds = -(advance_ms as f64) / 1000.0;
+    if seconds == 0.0 {
+        "--audio-delay=0.000".to_string()
+    } else {
+        format!("--audio-delay={seconds:.3}")
+    }
+}
+
+/// JSON command for mpv's IPC socket that nudges the running player's
+/// `audio-delay` by `delta_ms` of audio advance (positive = audio earlier).
+pub fn mpv_ipc_add_delay(delta_ms: i32) -> String {
+    let seconds = -(delta_ms as f64) / 1000.0;
+    // Avoid formatting negative zero ("-0.000").
+    let seconds = if seconds == 0.0 { 0.0 } else { seconds };
+    format!("{{\"command\":[\"add\",\"audio-delay\",{seconds:.3}]}}\n")
 }
 
 #[cfg(test)]
@@ -505,6 +545,43 @@ mod tests {
         assert_eq!(
             recommended_audio_delay_ms(&bt_unknown, &devices),
             Some(ASSUMED_BLUETOOTH_DELAY_MS)
+        );
+    }
+
+    #[test]
+    fn lip_sync_trim_and_mpv_arguments() {
+        let mut profile = Profile::default();
+        profile.listeners[0].device = Some("bluez_output.AA.1".into());
+        profile.listeners[1].device = None;
+        let devices = vec![test_device(
+            "bluez_output.AA.1",
+            DeviceKind::Bluetooth,
+            Some(150),
+        )];
+        assert_eq!(player_advance_ms(&profile, &devices), Some(150));
+        assert_eq!(mpv_audio_delay_arg(150), "--audio-delay=-0.150");
+        assert_eq!(mpv_audio_delay_arg(0), "--audio-delay=0.000");
+        assert_eq!(mpv_audio_delay_arg(-40), "--audio-delay=0.040");
+
+        profile.lip_sync_trim_ms = 40;
+        assert_eq!(player_advance_ms(&profile, &devices), Some(190));
+        profile.lip_sync_trim_ms = -200;
+        assert_eq!(player_advance_ms(&profile, &devices), Some(-50));
+        profile.lip_sync_trim_ms = 99_999;
+        profile.clamp_values();
+        assert_eq!(profile.lip_sync_trim_ms, MAX_LIP_SYNC_TRIM_MS);
+
+        assert_eq!(
+            mpv_ipc_add_delay(20),
+            "{\"command\":[\"add\",\"audio-delay\",-0.020]}\n"
+        );
+        assert_eq!(
+            mpv_ipc_add_delay(-20),
+            "{\"command\":[\"add\",\"audio-delay\",0.020]}\n"
+        );
+        assert_eq!(
+            mpv_ipc_add_delay(0),
+            "{\"command\":[\"add\",\"audio-delay\",0.000]}\n"
         );
     }
 

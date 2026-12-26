@@ -31,6 +31,8 @@ pub enum EngineCommand {
     RenameProfile { id: String, name: String },
     DeleteProfile { id: String },
     PlayTestTone,
+    AdjustLipSyncTrim { delta_ms: i32 },
+    Resync,
     Refresh,
     Quit,
 }
@@ -69,6 +71,12 @@ pub fn handle_command(engine: &mut Engine, command: EngineCommand) {
         EngineCommand::PlayTestTone => {
             if let Err(err) = engine.play_test_tone() {
                 engine.report(format!("Could not play the test tone: {err:#}"));
+            }
+        }
+        EngineCommand::AdjustLipSyncTrim { delta_ms } => engine.adjust_lip_sync_trim(delta_ms),
+        EngineCommand::Resync => {
+            if let Err(err) = engine.resync() {
+                engine.report(format!("Could not re-sync the audio paths: {err:#}"));
             }
         }
         EngineCommand::Refresh => engine.tick(),

@@ -221,12 +221,15 @@ pub fn cmd_status() -> Result<()> {
         }
     }
 
-    if let Some(ms) = crate::model::recommended_audio_delay_ms(&profile, &devices) {
-        if ms > 0 {
+    if let Some(advance) = crate::model::player_advance_ms(&profile, &devices) {
+        let slowest = crate::model::recommended_audio_delay_ms(&profile, &devices).unwrap_or(0);
+        if slowest > 0 || profile.lip_sync_trim_ms != 0 {
             println!();
             println!(
-                "  Lip sync      mpv --audio-delay=-{:.3}  (slowest path ≈ {ms} ms)",
-                ms as f64 / 1000.0
+                "  Lip sync      mpv {}  ({} ms path, trim {:+} ms)",
+                crate::model::mpv_audio_delay_arg(advance),
+                slowest,
+                profile.lip_sync_trim_ms
             );
         }
     }
@@ -293,17 +296,36 @@ pub fn cmd_lip_sync() -> Result<()> {
     }
 
     println!();
-    match crate::model::recommended_audio_delay_ms(&profile, &devices) {
-        Some(ms) if ms > 0 => {
-            let seconds = ms as f64 / 1000.0;
-            println!("  Recommended player offset: -{seconds:.3} s ({ms} ms slowest path)");
-            println!("    mpv:  mpv --audio-delay=-{seconds:.3} \"movie.mkv\"");
+    let slowest = crate::model::recommended_audio_delay_ms(&profile, &devices);
+    if profile.lip_sync_trim_ms != 0 {
+        println!(
+            "  Extra lip-sync trim: {:+} ms (saved in this profile)",
+            profile.lip_sync_trim_ms
+        );
+    }
+    match crate::model::player_advance_ms(&profile, &devices) {
+        Some(advance) if advance != 0 => {
+            let seconds = advance.unsigned_abs() as f64 / 1000.0;
+            let verb = if advance > 0 {
+                "advance audio by"
+            } else {
+                "delay audio by"
+            };
             println!(
-                "    VLC:  Tools → Track Synchronization → Audio track synchronization: -{ms} ms"
+                "  Player offset: {verb} {seconds:.3} s ({advance:+} ms effective; {} ms slowest path)",
+                slowest.unwrap_or(0)
+            );
+            println!(
+                "    mpv:  mpv {} \"movie.mkv\"",
+                crate::model::mpv_audio_delay_arg(advance)
+            );
+            let vlc_ms = -advance;
+            println!(
+                "    VLC:  Tools → Track Synchronization → Audio track synchronization: {vlc_ms:+} ms"
             );
         }
         Some(_) => {
-            println!("  No player offset is needed for the current outputs (0 ms reported).")
+            println!("  No player offset is needed for the current outputs (0 ms effective).")
         }
         None => println!("  Assign at least one connected headphone to get a recommendation."),
     }

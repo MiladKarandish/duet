@@ -8,6 +8,7 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 use libadwaita as adw;
@@ -480,9 +481,135 @@ github.com/MiladKarandish/duet";
 
 /// True when an executable named `program` exists on PATH.
 fn program_in_path(program: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
     std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+        .map(|paths| {
+            std::env::split_paths(&paths).any(|dir| {
+                dir.join(program).is_file()
+                    && std::fs::metadata(dir.join(program))
+                        .map(|meta| meta.permissions().mode() & 0o111 != 0)
+                        .unwrap_or(false)
+            })
+        })
         .unwrap_or(false)
+}
+
+fn mpv_socket_path() -> std::path::PathBuf {
+    config::runtime_dir().join("mpv.sock")
+}
+
+/// Send `{"command":["add","audio-delay",…]}` to a running mpv IPC socket.
+fn send_mpv_ipc(socket: &std::path::Path, delta_ms: i32) -> bool {
+    use std::io::Write;
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket) else {
+        return false;
+    };
+    let command = crate::model::mpv_ipc_add_delay(delta_ms);
+    stream.write_all(command.as_bytes()).is_ok()
+}
+
+/// State behind the Lip Sync dialog so the fine-tune controls can update the
+/// text and the mpv command without rebuilding the dialog.
+struct LipSyncUi {
+    app: Rc<App>,
+    info: gtk::Label,
+    trim_label: gtk::Label,
+    status: gtk::Label,
+    command: RefCell<String>,
+    trim_ms: Cell<i64>,
+    base_advance_ms: Option<i64>,
+    socket: std::path::PathBuf,
+}
+
+impl LipSyncUi {
+    fn advance_ms(&self) -> Option<i64> {
+        self.base_advance_ms.map(|base| base + self.trim_ms.get())
+    }
+
+    fn refresh(&self) {
+        let trim = self.trim_ms.get();
+        let text = match self.base_advance_ms {
+            Some(base) => {
+                let advance = base + trim;
+                let mpv_arg = crate::model::mpv_audio_delay_arg(advance);
+                let detail = if trim == 0 {
+                    format!("{base} ms slowest path")
+                } else {
+                    format!("{base} ms path {trim:+} ms trim")
+                };
+                let offset_line = if advance > 0 {
+                    format!(
+                        "Player offset: advance audio by {:.3} s ({detail})",
+                        advance as f64 / 1000.0
+                    )
+                } else if advance < 0 {
+                    format!(
+                        "Player offset: delay audio by {:.3} s ({detail})",
+                        (-advance) as f64 / 1000.0
+                    )
+                } else {
+                    format!("Player offset: none ({detail})")
+                };
+                let vlc_ms = -advance;
+                format!(
+                    "{offset_line}\nmpv:  mpv {mpv_arg} \"movie.mkv\"\nVLC:  Track Synchronization → Audio track: {vlc_ms:+} ms"
+                )
+            }
+            None => "Connect your headphones and start Duet to get a recommendation.".to_string(),
+        };
+        self.info.set_text(&text);
+        self.trim_label.set_text(&format!(
+            "Extra lip-sync trim: {trim:+} ms (saved in this profile)"
+        ));
+        let command = match self.base_advance_ms {
+            Some(_) => format!(
+                "mpv {} \"movie.mkv\"",
+                crate::model::mpv_audio_delay_arg(self.advance_ms().unwrap_or(0))
+            ),
+            None => "mpv \"movie.mkv\"".to_string(),
+        };
+        *self.command.borrow_mut() = command;
+    }
+
+    fn set_status(&self, text: &str, error: bool) {
+        if error {
+            self.status.add_css_class("duet-status-error");
+        } else {
+            self.status.remove_css_class("duet-status-error");
+        }
+        self.status.set_text(text);
+        self.status.set_visible(true);
+    }
+
+    fn adjust(&self, delta_ms: i32) {
+        if self.base_advance_ms.is_none() {
+            self.set_status("Connect your headphones and start Duet first.", true);
+            return;
+        }
+        let current = self.trim_ms.get();
+        let limit = crate::model::MAX_LIP_SYNC_TRIM_MS as i64;
+        let next = (current + delta_ms as i64).clamp(-limit, limit);
+        let actual = (next - current) as i32;
+        if actual == 0 {
+            self.set_status("Extra lip-sync trim is already at its limit.", true);
+            return;
+        }
+        self.trim_ms.set(next);
+        self.refresh();
+        self.app
+            .send(EngineCommand::AdjustLipSyncTrim { delta_ms: actual });
+        if send_mpv_ipc(&self.socket, actual) {
+            self.set_status(
+                &format!("Trim {actual:+} ms — applied to the running mpv."),
+                false,
+            );
+        } else {
+            self.set_status(
+                &format!("Trim {actual:+} ms — saved in this profile."),
+                false,
+            );
+        }
+    }
 }
 
 fn show_lip_sync_dialog(app: &Rc<App>) {
@@ -521,11 +648,6 @@ fn show_lip_sync_dialog(app: &Rc<App>) {
     }
 
     let recommended = crate::model::recommended_audio_delay_ms(&profile, &devices);
-    let delay_text = match recommended {
-        Some(ms) if ms > 0 => format!("{:.3}", ms as f64 / 1000.0),
-        _ => String::new(),
-    };
-
     let dialog = adw::AlertDialog::builder()
         .heading("Lip Sync")
         .body("Duet can only add delay — it cannot make Bluetooth audio arrive sooner. To line the picture up with your headphones, advance the audio in the player by the slowest path's latency.")
@@ -537,7 +659,6 @@ fn show_lip_sync_dialog(app: &Rc<App>) {
         let paths = gtk::Label::new(Some(&rows.join("\n")));
         paths.set_xalign(0.0);
         paths.set_wrap(true);
-        paths.set_selectable(false);
         paths.add_css_class("duet-small");
         controls.append(&paths);
     }
@@ -545,23 +666,26 @@ fn show_lip_sync_dialog(app: &Rc<App>) {
     let info = gtk::Label::new(None);
     info.set_xalign(0.0);
     info.set_wrap(true);
-    info.set_selectable(false);
-    match recommended {
-        Some(ms) if ms > 0 => {
-            info.set_text(&format!(
-                "Recommended player offset: −{delay_text} s\nmpv:  mpv --audio-delay=-{delay_text} \"movie.mkv\"\nVLC:  Tools → Track Synchronization → Audio track synchronization: −{ms} ms"
-            ));
-        }
-        Some(_) => {
-            info.set_text("No player offset is needed for the current outputs (0 ms reported).");
-        }
-        None => {
-            info.set_text("Connect your headphones and start Duet to get a recommendation.");
-        }
-    }
     info.add_css_class("duet-small");
     controls.append(&info);
 
+    // ---- Fine-tune row -----------------------------------------------------
+    let trim_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let earlier = gtk::Button::with_label("Audio earlier");
+    earlier.set_tooltip_text(Some("Advance audio by 20 ms (saves to this profile)"));
+    let later = gtk::Button::with_label("Audio later");
+    later.set_tooltip_text(Some("Delay audio by 20 ms (saves to this profile)"));
+    earlier.set_sensitive(recommended.is_some());
+    later.set_sensitive(recommended.is_some());
+    let trim_label = gtk::Label::new(None);
+    trim_label.set_xalign(0.0);
+    trim_label.add_css_class("duet-caption");
+    trim_row.append(&earlier);
+    trim_row.append(&later);
+    controls.append(&trim_row);
+    controls.append(&trim_label);
+
+    // ---- Action buttons ----------------------------------------------------
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let copy_button = gtk::Button::with_label("Copy mpv command");
     let open_button = gtk::Button::with_label("Open movie in mpv…");
@@ -589,45 +713,60 @@ fn show_lip_sync_dialog(app: &Rc<App>) {
     dialog.set_default_response(Some("close"));
     dialog.set_close_response("close");
 
-    let command = if recommended.unwrap_or(0) > 0 {
-        format!("mpv --audio-delay=-{delay_text} \"movie.mkv\"")
-    } else {
-        "mpv \"movie.mkv\"".to_string()
-    };
+    let base_advance_ms = recommended.map(|ms| {
+        // Player advance equals the slowest path; exact value mirrors
+        // player_advance_ms with trim = 0.
+        ms as i64
+    });
+    let ui = Rc::new(LipSyncUi {
+        app: Rc::clone(app),
+        info,
+        trim_label,
+        status: status_label,
+        command: RefCell::new(String::new()),
+        trim_ms: Cell::new(profile.lip_sync_trim_ms as i64),
+        base_advance_ms,
+        socket: mpv_socket_path(),
+    });
+    ui.refresh();
+
     {
-        let status = status_label.clone();
+        let ui = Rc::clone(&ui);
+        earlier.connect_clicked(move |_| ui.adjust(20));
+    }
+    {
+        let ui = Rc::clone(&ui);
+        later.connect_clicked(move |_| ui.adjust(-20));
+    }
+    {
+        let ui = Rc::clone(&ui);
         copy_button.connect_clicked(move |_| {
+            let command = ui.command.borrow().clone();
             if let Some(display) = gtk::gdk::Display::default() {
                 display.clipboard().set_text(&command);
-                status.remove_css_class("duet-status-error");
-                status.set_text("Copied the mpv command to the clipboard.");
-                status.set_visible(true);
+                ui.set_status("Copied the mpv command to the clipboard.", false);
             } else {
-                status.add_css_class("duet-status-error");
-                status.set_text("No clipboard is available in this session.");
-                status.set_visible(true);
+                ui.set_status("No clipboard is available in this session.", true);
             }
         });
     }
     {
+        let ui = Rc::clone(&ui);
         let window = app.window.clone();
-        let status = status_label.clone();
         let dialog_for_open = dialog.clone();
-        let delay_ms = recommended.unwrap_or(0);
         open_button.connect_clicked(move |_| {
             if !program_in_path("mpv") {
-                status.add_css_class("duet-status-error");
-                status.set_text(
+                ui.set_status(
                     "mpv was not found in your PATH. Install mpv or copy the command above.",
+                    true,
                 );
-                status.set_visible(true);
                 return;
             }
             let file_dialog = gtk::FileDialog::builder()
                 .title("Choose a movie to play in mpv")
                 .modal(true)
                 .build();
-            let status = status.clone();
+            let ui = Rc::clone(&ui);
             let dialog = dialog_for_open.clone();
             file_dialog.open(
                 Some(&window),
@@ -639,10 +778,14 @@ fn show_lip_sync_dialog(app: &Rc<App>) {
                     let Some(path) = file.path() else {
                         return;
                     };
-                    let mut mpv = std::process::Command::new("mpv");
-                    if delay_ms > 0 {
-                        mpv.arg(format!("--audio-delay=-{:.3}", delay_ms as f64 / 1000.0));
+                    if let Some(parent) = ui.socket.parent() {
+                        let _ = std::fs::create_dir_all(parent);
                     }
+                    let _ = std::fs::remove_file(&ui.socket);
+                    let advance = ui.advance_ms().unwrap_or(0);
+                    let mut mpv = std::process::Command::new("mpv");
+                    mpv.arg(crate::model::mpv_audio_delay_arg(advance));
+                    mpv.arg(format!("--input-ipc-server={}", ui.socket.display()));
                     mpv.arg("--")
                         .arg(&path)
                         .stdin(std::process::Stdio::null())
@@ -653,9 +796,7 @@ fn show_lip_sync_dialog(app: &Rc<App>) {
                             let _ = dialog.close();
                         }
                         Err(err) => {
-                            status.add_css_class("duet-status-error");
-                            status.set_text(&format!("Could not start mpv: {err}"));
-                            status.set_visible(true);
+                            ui.set_status(&format!("Could not start mpv: {err}"), true);
                         }
                     }
                 },
@@ -864,6 +1005,10 @@ fn build_app(
     let item_rename = menu_item("document-edit-symbolic", "Rename Profile…");
     let item_delete = menu_item("user-trash-symbolic", "Delete Profile");
     let sep1 = gtk::Separator::new(gtk::Orientation::Horizontal);
+    let item_resync = menu_item("view-refresh-symbolic", "Re-sync Audio");
+    item_resync.set_tooltip_text(Some(
+        "Restart both headphone audio paths (fixes stuck or drifting sound)",
+    ));
     let item_sync = menu_item("preferences-desktop-balance-symbolic", "Lip Sync…");
     let sep2 = gtk::Separator::new(gtk::Orientation::Horizontal);
     let item_about = menu_item("help-about-symbolic", "About Duet");
@@ -872,6 +1017,7 @@ fn build_app(
     menu_box.append(&item_rename);
     menu_box.append(&item_delete);
     menu_box.append(&sep1);
+    menu_box.append(&item_resync);
     menu_box.append(&item_sync);
     menu_box.append(&sep2);
     menu_box.append(&item_about);
@@ -1060,6 +1206,14 @@ fn build_app(
     {
         let app = Rc::clone(&app);
         let popover = menu_popover.clone();
+        item_resync.connect_clicked(move |_| {
+            popover.popdown();
+            app.send(EngineCommand::Resync);
+        });
+    }
+    {
+        let app = Rc::clone(&app);
+        let popover = menu_popover.clone();
         item_sync.connect_clicked(move |_| {
             popover.popdown();
             let app_dialog = Rc::clone(&app);
@@ -1096,6 +1250,52 @@ fn build_app(
             app.send(EngineCommand::Quit);
             glib::Propagation::Proceed
         });
+    }
+
+    // ---- Keyboard shortcuts -------------------------------------------------
+    {
+        let group = gio::SimpleActionGroup::new();
+
+        let toggle_session = gio::SimpleAction::new("toggle-session", None);
+        {
+            let app = Rc::clone(&app);
+            toggle_session.connect_activate(move |_, _| {
+                let running = app.snapshot().map(|s| s.session.running).unwrap_or(false);
+                app.send(if running {
+                    EngineCommand::Stop
+                } else {
+                    EngineCommand::Start
+                });
+            });
+        }
+        gio::prelude::ActionMapExt::add_action(&group, &toggle_session);
+
+        let test_tone = gio::SimpleAction::new("test-tone", None);
+        {
+            let app = Rc::clone(&app);
+            test_tone.connect_activate(move |_, _| app.send(EngineCommand::PlayTestTone));
+        }
+        gio::prelude::ActionMapExt::add_action(&group, &test_tone);
+
+        let lip_sync = gio::SimpleAction::new("lip-sync", None);
+        {
+            let app = Rc::clone(&app);
+            lip_sync.connect_activate(move |_, _| show_lip_sync_dialog(&app));
+        }
+        gio::prelude::ActionMapExt::add_action(&group, &lip_sync);
+
+        let resync = gio::SimpleAction::new("resync", None);
+        {
+            let app = Rc::clone(&app);
+            resync.connect_activate(move |_, _| app.send(EngineCommand::Resync));
+        }
+        gio::prelude::ActionMapExt::add_action(&group, &resync);
+
+        app.window.insert_action_group("win", Some(&group));
+        application.set_accels_for_action("win.toggle-session", &["<Control>Return"]);
+        application.set_accels_for_action("win.test-tone", &["<Control>t"]);
+        application.set_accels_for_action("win.lip-sync", &["<Control>l"]);
+        application.set_accels_for_action("win.resync", &["<Control>r"]);
     }
 
     app

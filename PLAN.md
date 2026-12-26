@@ -343,14 +343,22 @@ Life Note 3i path compensates for the LDAC headset arriving later.
       copy mpv command to clipboard, “Open movie in mpv…” with the computed
       `--audio-delay`, VLC instructions, wired/unknown-latency messaging
 - [x] `duet lip-sync` CLI command with the same latency table and commands
+- [x] Per-profile lip-sync fine tuning (`lip_sync_trim_ms`, ±1000 ms, saved
+      with the profile; shown in `duet lip-sync` and `duet status`)
+- [x] “Audio earlier / Audio later” 20 ms trim controls in the dialog; live
+      trim of the running movie via mpv IPC socket when Duet launched mpv
+- [x] “Re-sync Audio” (menu + `Ctrl+R`) restarts both loopback paths
+- [x] In-app shortcuts: `Ctrl+Return` toggle session, `Ctrl+T` test tone,
+      `Ctrl+L` Lip Sync dialog
 - [ ] Flash & click acoustic calibration (measured perceived latency)
-- [ ] Per-profile lip-sync offset & automatic live trim over mpv IPC
-- [ ] Optional drift "re-sync" action (restart loopbacks) exposed in the UI
 
 ### Phase 4 — Depth (v0.3+)
+- [x] Distribution basics: `scripts/package.sh` builds `.deb` + `.tar.gz`;
+      tag-triggered GitHub release workflow attaches them
 - [ ] Per-listener parametric EQ (PipeWire filter-chain + LSP) and presets
 - [ ] Per-app routing (send chosen apps to the Duet mix; keep others out)
-- [ ] Global shortcuts, tray icon, systemd user service
+- [ ] Tray icon, systemd user service, desktop-global shortcuts (in-app
+      shortcuts are done)
 - [ ] Cross-PC "second listener over Wi-Fi" (Snapcast integration)
 - [ ] Voice effects for the mic (separate subsystem, later)
 

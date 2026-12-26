@@ -91,6 +91,16 @@ Install the binary, desktop entry and icon for the current user
 ./scripts/install.sh
 ```
 
+Build distributable artifacts into `dist/` (a `.deb` for Debian/Ubuntu and a
+relocatable `.tar.gz`):
+
+```bash
+./scripts/package.sh
+```
+
+Pushing a `v*` tag runs the release workflow and attaches both artifacts to a
+GitHub Release.
+
 ## Using Duet
 
 1. Connect both headphones (Bluetooth or wired). On a fresh profile Duet picks
@@ -153,18 +163,30 @@ two halves separately:
   path:
 
   - **Open movie in mpv…** chooses a file and starts mpv with the computed
-    `--audio-delay` (for example `-0.150`) already applied.
-  - **Copy mpv command** puts `mpv --audio-delay=-0.150 "movie.mkv"` on the
-    clipboard.
-  - For **VLC**: Tools → Track Synchronization → Audio track synchronization:
-    `-150` ms.
+    `--audio-delay` (for example `-0.150`) already applied, plus a private IPC
+    socket so Duet can fine-tune it live.
+  - **Audio earlier / Audio later** nudge the player offset by 20 ms. The trim
+    is saved in the active profile and, if Duet launched mpv, applied to the
+    running movie immediately over mpv’s IPC socket.
+  - **Copy mpv command** puts the equivalent `mpv --audio-delay=… "movie.mkv"`
+    on the clipboard.
+  - For **VLC**: Tools → Track Synchronization → Audio track synchronization.
   - Browsers generally cannot be adjusted.
 
-  Fine-tune while watching by changing `audio-delay` in 20 ms steps (negative
-  values advance audio). When a Bluetooth headset does not report a latency,
-  Duet falls back to a typical 150 ms and says so.
+  When a Bluetooth headset does not report a latency, Duet falls back to a
+  typical 150 ms and says so. If audio ever drifts or gets stuck, **Re-sync
+  Audio** in the menu restarts both headphone paths without ending the session.
 
 <img src="screenshots/lip-sync.png" alt="Duet Lip Sync dialog" width="560">
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+Return` | Start / End Movie Night |
+| `Ctrl+T` | Play the test tone |
+| `Ctrl+L` | Open the Lip Sync dialog |
+| `Ctrl+R` | Re-sync the headphone audio paths |
 
 ## CLI
 

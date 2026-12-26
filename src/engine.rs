@@ -13,7 +13,9 @@ use anyhow::{anyhow, Result};
 
 use crate::audio::{AudioBackend, LoopbackSpec, StreamInfo, MIX_SINK_DESCRIPTION, MIX_SINK_NAME};
 use crate::config;
-use crate::model::{AppConfig, DeviceInfo, DeviceKind, Listener, Profile, MAX_DELAY_MS};
+use crate::model::{
+    AppConfig, DeviceInfo, DeviceKind, Listener, Profile, MAX_DELAY_MS, MAX_LIP_SYNC_TRIM_MS,
+};
 use crate::runtime::{self, SessionRecord};
 use crate::tone;
 
@@ -888,6 +890,42 @@ impl Engine {
         }
         self.after_change();
         true
+    }
+
+    /// Nudge the active profile's lip-sync fine tuning by `delta_ms`.
+    /// Positive values advance audio further (earlier), negative values delay it.
+    pub fn adjust_lip_sync_trim(&mut self, delta_ms: i32) {
+        let current = self.config.active_profile().lip_sync_trim_ms;
+        let next = (current + delta_ms).clamp(-MAX_LIP_SYNC_TRIM_MS, MAX_LIP_SYNC_TRIM_MS);
+        if next != current {
+            self.config.active_profile_mut().lip_sync_trim_ms = next;
+            self.persist();
+        }
+    }
+
+    /// Restart every loopback of the running session. Useful if audio ever
+    /// drifts or a path gets stuck; no-op when no session is running.
+    pub fn resync(&mut self) -> Result<()> {
+        if self.session.is_none() {
+            return Ok(());
+        }
+        if let Some(session) = self.session.as_mut() {
+            for (id, state) in session.listeners.iter_mut() {
+                let name = state
+                    .loopback_name
+                    .clone()
+                    .unwrap_or_else(|| format!("duet_{id}"));
+                let _ = self.backend.stop_loopback(&name);
+                state.target_sink = None;
+                state.delay_ms = 0;
+                state.reset_applied();
+                state.just_restarted = false;
+                state.restarted_at = None;
+                state.status = Some(ListenerStatus::Connecting);
+            }
+        }
+        self.after_change();
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -1871,6 +1909,40 @@ mod tests {
             Some(290),
             "150 ms reported link + 140 ms sync delay on listener B is the slowest path"
         );
+    }
+
+    #[test]
+    fn lip_sync_trim_is_clamped_and_persisted() {
+        let mut f = fixture();
+        f.engine.adjust_lip_sync_trim(40);
+        assert_eq!(f.engine.snapshot().profile.lip_sync_trim_ms, 40);
+        let saved = config::load_from(&f.config_path).unwrap();
+        assert_eq!(saved.active_profile().lip_sync_trim_ms, 40);
+        f.engine.adjust_lip_sync_trim(-100);
+        assert_eq!(f.engine.snapshot().profile.lip_sync_trim_ms, -60);
+        f.engine.adjust_lip_sync_trim(5000);
+        assert_eq!(f.engine.snapshot().profile.lip_sync_trim_ms, 1000);
+        f.engine.adjust_lip_sync_trim(-99999);
+        assert_eq!(f.engine.snapshot().profile.lip_sync_trim_ms, -1000);
+    }
+
+    #[test]
+    fn resync_restarts_all_loopbacks_and_keeps_the_session_active() {
+        let mut f = fixture();
+        f.engine.start().unwrap();
+        f.engine.tick();
+        let before_a = f.mock.duet_stream("duet_a").unwrap().index;
+        let before_b = f.mock.duet_stream("duet_b").unwrap().index;
+        f.engine.resync().unwrap();
+        let snap = f.engine.snapshot();
+        assert!(snap.session.running);
+        for listener in &snap.session.listeners {
+            assert!(listener.status.is_active(), "{:?}", listener.status);
+        }
+        assert_ne!(f.mock.duet_stream("duet_a").unwrap().index, before_a);
+        assert_ne!(f.mock.duet_stream("duet_b").unwrap().index, before_b);
+        assert_eq!(f.mock.duet_stream("duet_b").unwrap().volume, Some(55));
+        assert_eq!(f.mock.loopbacks()["duet_b"].delay_ms, 140);
     }
 
     #[test]
