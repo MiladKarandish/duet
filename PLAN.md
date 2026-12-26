@@ -1,0 +1,299 @@
+# Duet — design & plan
+
+> Movie nights for two on Linux. One PC, two pairs of headphones, separate
+> volume, properly in sync, and a UI that feels at home on the desktop.
+
+This document is the working plan for **Duet**. It describes the problem, the
+audio architecture we verified on real hardware, the UX we are aiming for, and
+how the work is staged.
+
+---
+
+## 1. What we are solving
+
+Watching a movie with someone on one PC usually means one of:
+
+- one pair of headphones / a splitter cable (one shared volume, tangled wires),
+- speakers (wakes the house, poor quality),
+- a Windows-only app like PairPlay.
+
+The previous home-grown setup was a static PipeWire `combine-stream` sink
+(`both_headphones`) with two Bluetooth headphones behind it. It worked, but:
+
+- one volume for both listeners,
+- no delay compensation between the two headphones,
+- no help with A/V lip-sync (both Bluetooth paths are late vs. the video),
+- no visibility into which codec/profile each headset is using,
+- hard-coded device MACs in a config file, manual reconnects/relinking after
+  every WirePlumber restart,
+- no UI, no profiles, no test signal, no way to see what is going on.
+
+Duet replaces that with a live, self-healing session managed by a proper app.
+
+### Target hardware (what we verify against)
+
+- Ubuntu 26.04, GNOME (Wayland), PipeWire 1.6.x, WirePlumber 0.5.x
+- TP-Link UB500 Bluetooth adapter, two Soundcore headphones
+  (Space One: LDAC; Life Note 3i: SBC) — a shared adapter with mixed codecs
+- Any other PipeWire output (wired/USB DAC, built-in analog, HDMI) also works.
+
+### Bluetooth reality check (measured/known for this setup)
+
+- Two A2DP links on one adapter share airtime. Stable combination here:
+  **Space One = LDAC (auto, 48 kHz), Life Note 3i = plain SBC (48 kHz)**.
+- Forcing LDAC HQ/96 kHz or SBC-XQ on the second headset causes dropouts.
+- Both headsets cannot use SBC/SBC-XQ simultaneously on BlueZ
+  (`endpoint .../A2DPSource/sbc in use`).
+- WirePlumber may bring a headset up in HFP (`headset-head-unit`); playback
+  quality collapses to phone-call quality. Duet must surface this loudly.
+- Never autoswitch to HFP when an app opens the mic
+  (`bluetooth.autoswitch-to-headset-profile = false`).
+
+These facts inform the **quality diagnostics** in the app; the app itself
+stays device-agnostic.
+
+---
+
+## 2. Design principles
+
+1. **Native PipeWire, no config-file surgery.** A session is created at runtime
+   and torn down cleanly. We never edit `~/.config/pipewire` or ask the user to
+   restart services.
+2. **Own the mix only while it is active.** On start, Duet becomes the default
+   sink and adopts playing streams. On stop, it puts things back the way they
+   were.
+3. **Never lose system audio.** A crash or `SIGKILL` of the UI must be
+   recoverable (`duet stop` / next launch cleans up stale Duet objects).
+4. **The engine is headless and testable.** UI and CLI are thin clients of the
+   same core. Audio operations are abstracted behind a trait so the engine can
+   be tested without touching real devices.
+5. **Measure, don't guess.** Every runtime decision (which stream belongs to
+   listener A, is the loopback alive, is the device back) is verified against
+   PipeWire state, not assumed.
+6. **Quietly excellent defaults, depth on demand.** A good default session in
+   one click; delay, lip-sync, codecs and diagnostics one level down.
+
+---
+
+## 3. Session audio graph
+
+```
+  movie player / browser / anything
+                 │
+                 ▼
+      ┌───────────────────────┐         virtual null sink: "Duet Movie Night"
+      │  duet_mix (.monitor)  │         (owned by the session, not a config file)
+      └───────────┬───────────┘
+                  │
+        ┌─────────┴──────────┐
+        ▼                    ▼
+  pw-loopback A        pw-loopback B            per-listener delay applied here
+  (delay 0 ms)         (delay 150 ms)           (pw-loopback --delay, seconds)
+        │                    │
+        ▼                    ▼
+  Space One (LDAC)     Life Note 3i (SBC)        hardware sinks
+```
+
+| Piece | Mechanism | Notes |
+|---|---|---|
+| Mix sink | `pw-cli create-node adapter` → `support.null-audio-sink`, `object.linger=true`, 48 kHz stereo, description `Duet Movie Night`, name `duet_mix` | Created at session start, destroyed with `pw-cli destroy <id>` on stop. |
+| Per-listener path | `pw-loopback --name duet_<id> -C duet_mix.monitor -P <device-sink> --delay <sec>` | One child process per listener. Playback stream appears as `output.duet_<id>`. |
+| Per-listener volume / mute | Loopback playback stream volume via `pactl set-sink-input-volume` / `set-sink-input-mute` (looked up by `node.name = output.duet_<id>`) | Independent of device volume; device volume/hardware buttons stay untouched. |
+| Master volume | `duet_mix` sink volume | Media keys while Duet is default sink scale the whole session. |
+| Default sink | `pactl set-default-sink duet_mix`; remember previous default; restore on stop only if we still own it | |
+| Stream adoption | `pactl move-sink-input` for streams currently playing → `duet_mix`; on stop move streams still on `duet_mix` back to the restored default | |
+| Per-listener delay | `pw-loopback --delay` (float seconds), 0–600 ms in UI | Changing delay restarts only that listener's loopback (~100 ms gap). |
+| Health | Worker tick (~1.5 s) verifies devices, loopback process alive, playback stream present on the right sink | Auto-respawn when a headphone reconnects; UI shows "waiting for …". |
+| Test tone | Generated WAV played with `pw-play --target duet_mix` | Identical clicks through both paths — tune relative delay by ear. |
+| Stale cleanup | Find loopback processes by `--name duet_*`, destroy `duet_mix`, move orphaned streams | `duet stop`, or automatically on next start. |
+
+### Why not `module-combine-sink` / `combine-stream` for the core?
+
+- Shared volume, no per-listener delay control, and Bluetooth latency
+  compensation is poor. That is exactly the old setup's limitation.
+- A null sink + per-listener loopbacks gives independent gain, delay, and the
+  freedom to add per-listener EQ later in the same chain.
+
+### Sync model
+
+- **Relative sync (headphone vs. headphone):** the faster path gets a delay so
+  both listeners hear the same sample at the same time. Test tone + per-listener
+  Delay slider. Calibration persists per profile.
+- **Absolute A/V sync (both Bluetooth paths are late vs. video):** PipeWire can
+  only add delay, not remove it. Duet will measure perceived audio latency with
+  a "flash & click" calibration and then help the player compensate:
+  - mpv: launch helper / copyable `--audio-delay=-<seconds>` command
+  - VLC: exact desync value for Track Synchronization
+  - Browsers cannot be adjusted; the calibration dialog explains the limit.
+- **Drift:** PipeWire resamples non-clock-driving sinks to the graph clock;
+  loopback delay stays constant. A "re-sync" action restarts the loopbacks if
+  drift is ever audible.
+
+---
+
+## 4. Configuration & profiles
+
+`~/.config/duet/config.json` (XDG respected), human-readable and hand-editable:
+
+```json
+{
+  "version": 1,
+  "active_profile": "movie-night",
+  "profiles": [
+    {
+      "id": "movie-night",
+      "name": "Movie Night",
+      "listeners": [
+        { "id": "a", "name": "Listener A", "device": "bluez_output...", "volume": 70, "delay_ms": 0, "muted": false },
+        { "id": "b", "name": "Listener B", "device": "bluez_output...", "volume": 60, "delay_ms": 140, "muted": false }
+      ],
+      "use_as_default_sink": true
+    }
+  ]
+}
+```
+
+- The engine supports N listeners; UI ships with two focused cards.
+- Profiles are copy-on-write: edits are saved immediately (debounced), switching
+  profiles while running reconciles devices/volumes/delays live.
+- A listener's device is stored by PipeWire sink name; if disconnected the
+  profile is kept and the engine waits for it to come back (no MAC hard-coding
+  in code; the device picker shows all real outputs).
+
+---
+
+## 5. UI/UX (GTK4 + libadwaita)
+
+A single calm window, native GNOME look:
+
+- **Header / hero:** app name, profile picker, and one big primary action:
+  `Start Movie Night` ↔ `End Movie Night` (suggested-action / destructive
+  style) with a live status line ("Both headphones ready" / "Waiting for
+  Life Note 3i…").
+- **Listener cards** (two side by side, responsive):
+  - identity dot + editable name,
+  - device dropdown (all real outputs; Bluetooth devices labelled with icon
+    and codec badge),
+  - big volume slider + mute button,
+  - delay control (slider + numeric ms, fine ±5 ms steppers),
+  - live status: `Connected · LDAC · 48 kHz · a2dp-sink` or warning pill
+    (`Headset mode (HFP) — playback quality is reduced`, `Disconnected`).
+- **Sound check:** `Play test tone` (shared ticks through both headsets) and
+  `Lip-sync calibration…` (Phase 2 dialog).
+- **Quality tips:** contextual `AdwBanner`/toast for HFP, missing device,
+  non-48 kHz rate, or shared-adapter mismatch.
+- **Menu:** About Duet, Preferences (open config folder / restore defaults),
+  Quit. Closing the window ends an active session cleanly.
+- **Icons/art:** custom app icon (two overlapping headphone arcs forming a
+  duet mark), monochrome symbolic icon for the tray later.
+- Dark/light follow the system Adwaita theme; no custom chrome. Keyboard
+  accessible, sensible labels, no tiny hit targets.
+
+Visual verification: screenshots live in `screenshots/`.
+
+---
+
+## 6. CLI
+
+The same binary exposes headless commands (great for scripts and debugging):
+
+```
+duet                     # launch the GUI
+duet devices             # list outputs (codec/profile/rate/state)
+duet status              # what is playing where; listeners; delays; health
+duet start [--headless]  # start session (foreground daemon; Ctrl+C = clean stop)
+duet stop                # stop a running session / clean stale Duet state
+duet doctor              # environment & quality checks
+duet tone                # play the sync test tone once
+```
+
+---
+
+## 7. Code layout
+
+```
+src/
+  main.rs            entry point: GUI by default, CLI subcommands otherwise
+  lib.rs             re-exports
+  model.rs           Listener, Profile, AppConfig, DeviceInfo, Codec, warnings
+  config.rs          load/save, defaults, migrations
+  audio/
+    mod.rs           AudioBackend trait + command output types
+    parse.rs         pure parsers for pactl/pw-dump text (unit-tested)
+    pipewire.rs      real backend: pactl, pw-cli, pw-play, /proc, child processes
+    mock.rs          in-memory backend for engine tests
+  engine.rs          session state machine: start/stop/reconcile/health
+  tone.rs            WAV generator (sync ticks, calibration click track)
+  ui/                GTK4/libadwaita front-end (window, listener cards, dialogs)
+  cli.rs             CLI rendering + command handlers
+data/                .desktop, app icon, metainfo
+scripts/             install helper, dev smoke test
+```
+
+Dependencies kept lean and deliberate: `serde`, `serde_json`, `clap`,
+`anyhow`, `gtk4`, `libadwaita`, `glib` (from the gtk-rs family), `async-channel`.
+
+---
+
+## 8. Roadmap
+
+### Phase 0 — Foundation (this commit)
+- [x] Repo, design doc, license, workspace
+- [x] CI workflow (fmt, clippy, tests, build on Ubuntu with GTK dev packages)
+
+### Phase 1 — Engine + CLI (v0.1)
+- [ ] `model`, `config` (profiles, defaults, load/save)
+- [ ] `pactl`/`pw-dump` parsers with fixtures
+- [ ] `PipeWireBackend`: devices, streams, null sink, loopbacks, volumes, default sink, cleanup
+- [ ] `SessionEngine`: start/stop, per-listener reconcile, delay updates, health/reconnect
+- [ ] Test tone generator + `pw-play`
+- [ ] `doctor` diagnostics (tools, PipeWire/WirePlumber versions, HFP, rate, codec notes)
+- [ ] CLI: devices/status/start/stop/doctor
+- [ ] Real-hardware smoke test on Space One + Life Note 3i
+
+### Phase 2 — GUI (v0.1)
+- [ ] GTK4/libadwaita app window, listener cards, hero action, profiles
+- [ ] Worker-thread engine bridge + live updates
+- [ ] Quality badges, warnings, empty/disconnected states
+- [ ] Test tone button in UI; app icon & desktop entry
+- [ ] Screenshots + README
+
+### Phase 3 — Sync assistant (v0.2)
+- [ ] Lip-sync calibration dialog (flash & click, measured latency)
+- [ ] mpv launch helper / copyable `--audio-delay` command; VLC instructions
+- [ ] Per-profile lip-sync offset & optional auto-apply via mpv IPC
+
+### Phase 4 — Depth (v0.3+)
+- [ ] Per-listener parametric EQ (PipeWire filter-chain + LSP) and presets
+- [ ] Per-app routing (send chosen apps to the Duet mix; keep others out)
+- [ ] Global shortcuts, tray icon, systemd user service
+- [ ] Cross-PC "second listener over Wi-Fi" (Snapcast integration)
+- [ ] Voice effects for the mic (separate subsystem, later)
+
+---
+
+## 9. Testing & verification
+
+- **Unit:** parsers (recorded real `pactl` output), config round-trip, engine
+  decisions with `MockBackend`, WAV header/sample correctness, warning rules.
+- **Real-device smoke (manual / scripted):** start session, assert nodes and
+  links via `pw-dump`/`pactl`, play a file, change volumes/delays, stop, assert
+  complete cleanup and restored default sink.
+- **UI:** launch under the session (or Xvfb in CI where feasible), GNOME
+  screenshot for visual review, check states via scripted flows.
+- **CI:** `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`,
+  `cargo build --release` on Ubuntu 26.04 with `libgtk-4-dev`,
+  `libadwaita-1-dev`.
+
+---
+
+## 10. Known risks
+
+| Risk | Mitigation |
+|---|---|
+| Bluetooth latency/drift varies per headset/firmware | Manual per-listener delay + test tone; calibration persists; re-sync action; measured lip-sync assistant in v0.2. |
+| Shared adapter bandwidth / codec conflicts | Surface active codec/profile per device; docs & `doctor` explain the stable LDAC+SBC combo; never force codecs behind the user's back. |
+| WirePlumber restarts / headset reconnect races | Health tick detects and respawns loopbacks; profiles keep intent; `duet stop` cleans stale state. |
+| HFP autoswitch ruins quality | Diagnostics flag `headset-head-unit`; `doctor` recommends the WirePlumber setting. |
+| DRM streaming (browsers) capped at 720p on Linux | Documented; lip-sync helper prefers mpv/VLC; local files give the best quality. |
+| PipeWire version differences across distros | Baseline PipeWire 1.2+/WirePlumber 0.5+; feature-detect `pw-loopback --delay`; clear error messages. |
