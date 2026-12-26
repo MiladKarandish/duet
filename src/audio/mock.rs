@@ -130,6 +130,7 @@ impl MockHandle {
             s.streams.clear();
             s.loopbacks.clear();
             s.mix_sink = None;
+            s.mix_volume = None;
             s.default_sink = None;
         });
     }

@@ -537,6 +537,7 @@ fn autoswitch_disabled_in_user_config() -> Option<bool> {
 
 pub fn cmd_doctor() -> Result<()> {
     let mut issues = 0usize;
+    let mut recommendations = 0usize;
     println!("Duet doctor");
     println!();
 
@@ -632,6 +633,7 @@ pub fn cmd_doctor() -> Result<()> {
             issues += 1;
         }
         None => {
+            recommendations += 1;
             println!("  ! Auto-switch to headset (HFP) profile is not disabled in ~/.config/wireplumber.");
             println!("    Recommended drop-in (~/.config/wireplumber/wireplumber.conf.d/51-bt-no-autoswitch.conf):");
             println!("      wireplumber.settings = {{");
@@ -641,8 +643,10 @@ pub fn cmd_doctor() -> Result<()> {
     }
 
     println!();
-    if issues == 0 {
+    if issues == 0 && recommendations == 0 {
         println!("All checks passed.");
+    } else if issues == 0 {
+        println!("Everything required works; {recommendations} recommendation(s) above.");
     } else {
         println!("{issues} thing(s) worth looking at (see above).");
     }

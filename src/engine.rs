@@ -120,6 +120,9 @@ struct SessionState {
     previous_default: Option<String>,
     take_default: bool,
     master_volume: u8,
+    /// Master volume most recently written to the mix sink, if known. `None`
+    /// means it must be (re)applied on the next reconcile.
+    applied_master: Option<u8>,
     listeners: HashMap<String, ListenerState>,
 }
 
@@ -133,7 +136,11 @@ pub struct Engine {
     default_sink: Option<String>,
     mix_sink_present: bool,
     session: Option<SessionState>,
+    /// Sticky message from the last user action (e.g. a failed start).
     notice: Option<String>,
+    /// Transient error from the latest periodic tick; cleared when the next
+    /// tick succeeds.
+    tick_error: Option<String>,
     config_error: Option<String>,
 }
 
@@ -155,6 +162,7 @@ impl Engine {
             mix_sink_present: false,
             session: None,
             notice: None,
+            tick_error: None,
             config_error: None,
         }
     }
@@ -226,7 +234,11 @@ impl Engine {
                 listeners: listener_views,
             },
             warnings,
-            notice: self.notice.clone().or_else(|| self.config_error.clone()),
+            notice: self
+                .notice
+                .clone()
+                .or_else(|| self.tick_error.clone())
+                .or_else(|| self.config_error.clone()),
         }
     }
 
@@ -234,10 +246,15 @@ impl Engine {
         self.session.is_some()
     }
 
-    /// Attach a user-facing message to the next snapshot (used by the worker
-    /// for command errors such as a failed `start`).
+    /// Attach a user-facing message to snapshots until the next user action
+    /// (used by the worker for command errors such as a failed `start`).
     pub fn report(&mut self, message: impl Into<String>) {
         self.notice = Some(message.into());
+    }
+
+    /// Dismiss the sticky message; called by the worker before a new command.
+    pub fn clear_notice(&mut self) {
+        self.notice = None;
     }
 
     // ------------------------------------------------------------------
@@ -247,9 +264,9 @@ impl Engine {
     /// Refresh device state and make sure the running session is healthy.
     /// Cheap enough to call every ~1.5 s; also called after every change.
     pub fn tick(&mut self) {
-        self.notice = None;
+        self.tick_error = None;
         if let Err(err) = self.tick_inner() {
-            self.notice = Some(format!("{err:#}"));
+            self.tick_error = Some(format!("{err:#}"));
         }
     }
 
@@ -279,11 +296,19 @@ impl Engine {
                 self.backend.set_default_sink(MIX_SINK_NAME)?;
                 self.default_sink = Some(MIX_SINK_NAME.to_string());
             }
-            self.backend
-                .set_master_volume(MIX_SINK_NAME, session.master_volume)?;
+            session.applied_master = None;
             for state in session.listeners.values_mut() {
                 state.reset_applied();
             }
+        }
+
+        // Apply the master volume when it was changed in the UI/profile, or
+        // after the mix sink was recreated. External changes (hardware media
+        // keys) are left alone until the user moves the slider again.
+        if session.applied_master != Some(session.master_volume) {
+            self.backend
+                .set_master_volume(MIX_SINK_NAME, session.master_volume)?;
+            session.applied_master = Some(session.master_volume);
         }
 
         let streams = self.backend.list_streams()?;
@@ -386,17 +411,24 @@ impl Engine {
                     let _ = self.backend.move_stream(stream.index, MIX_SINK_NAME);
                 }
             }
-            self.backend
-                .set_master_volume(MIX_SINK_NAME, profile.master_volume)?;
             Ok(())
         })();
 
         if let Err(err) = start_result {
-            let _ = self.backend.destroy_mix_sink(MIX_SINK_NAME);
-            self.mix_sink_present = false;
+            // Hand back any streams we already adopted before tearing down.
             if let Some(prev) = &existing_default {
+                if let Ok(streams) = self.backend.list_streams() {
+                    for stream in streams
+                        .iter()
+                        .filter(|s| !s.is_duet && s.sink_name.as_deref() == Some(MIX_SINK_NAME))
+                    {
+                        let _ = self.backend.move_stream(stream.index, prev);
+                    }
+                }
                 let _ = self.backend.set_default_sink(prev);
             }
+            let _ = self.backend.destroy_mix_sink(MIX_SINK_NAME);
+            self.mix_sink_present = false;
             return Err(err);
         }
 
@@ -418,6 +450,7 @@ impl Engine {
             previous_default: existing_default,
             take_default: profile.use_as_default_sink,
             master_volume: profile.master_volume,
+            applied_master: None,
             listeners,
         });
 
@@ -604,21 +637,86 @@ impl Engine {
     }
 
     pub fn set_listener_volume(&mut self, id: &str, volume: u8) {
-        if let Some(listener) = self.listener_mut(id) {
-            let volume = volume.min(100);
-            if listener.volume != volume {
-                listener.volume = volume;
-                self.after_change();
+        let volume = volume.min(100);
+        let Some(listener) = self.listener_mut(id) else {
+            return;
+        };
+        if listener.volume == volume {
+            return;
+        }
+        listener.volume = volume;
+
+        // Fast path while a session is live: change just this stream instead of
+        // re-scanning the whole graph on every slider step. Fall back to the
+        // regular reconcile if the stream is gone or the call fails.
+        let applied = if let Some(session) = self.session.as_mut() {
+            if let Some(state) = session.listeners.get_mut(id) {
+                if let Some(index) = state.applied_stream_index {
+                    match self.backend.set_stream_volume(index, volume) {
+                        Ok(()) => {
+                            state.applied_volume = Some(volume);
+                            true
+                        }
+                        Err(_) => {
+                            state.reset_applied();
+                            false
+                        }
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
             }
+        } else {
+            false
+        };
+
+        if applied {
+            self.persist();
+            self.write_record();
+        } else {
+            self.after_change();
         }
     }
 
     pub fn set_listener_muted(&mut self, id: &str, muted: bool) {
-        if let Some(listener) = self.listener_mut(id) {
-            if listener.muted != muted {
-                listener.muted = muted;
-                self.after_change();
+        let Some(listener) = self.listener_mut(id) else {
+            return;
+        };
+        if listener.muted == muted {
+            return;
+        }
+        listener.muted = muted;
+
+        let applied = if let Some(session) = self.session.as_mut() {
+            if let Some(state) = session.listeners.get_mut(id) {
+                if let Some(index) = state.applied_stream_index {
+                    match self.backend.set_stream_mute(index, muted) {
+                        Ok(()) => {
+                            state.applied_muted = Some(muted);
+                            true
+                        }
+                        Err(_) => {
+                            state.reset_applied();
+                            false
+                        }
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
             }
+        } else {
+            false
+        };
+
+        if applied {
+            self.persist();
+            self.write_record();
+        } else {
+            self.after_change();
         }
     }
 
@@ -654,11 +752,6 @@ impl Engine {
         if let Some(session) = self.session.as_mut() {
             session.master_volume = volume;
         }
-        if self.session.is_some() && self.mix_sink_present {
-            if let Err(err) = self.backend.set_master_volume(MIX_SINK_NAME, volume) {
-                self.notice = Some(format!("{err:#}"));
-            }
-        }
         self.after_change();
     }
 
@@ -674,14 +767,6 @@ impl Engine {
         let profile = self.config.active_profile().clone();
         if let Some(session) = self.session.as_mut() {
             session.master_volume = profile.master_volume;
-        }
-        if self.session.is_some() && self.mix_sink_present {
-            if let Err(err) = self
-                .backend
-                .set_master_volume(MIX_SINK_NAME, profile.master_volume)
-            {
-                self.notice = Some(format!("{err:#}"));
-            }
         }
         self.after_change();
     }
@@ -742,14 +827,6 @@ impl Engine {
             let profile = self.config.active_profile().clone();
             if let Some(session) = self.session.as_mut() {
                 session.master_volume = profile.master_volume;
-            }
-            if self.session.is_some() && self.mix_sink_present {
-                if let Err(err) = self
-                    .backend
-                    .set_master_volume(MIX_SINK_NAME, profile.master_volume)
-                {
-                    self.notice = Some(format!("{err:#}"));
-                }
             }
         }
         self.after_change();
@@ -891,7 +968,7 @@ fn reconcile_listener(
     let spec_changed =
         state.target_sink.as_deref() != Some(device_name) || state.delay_ms != listener.delay_ms;
     if spec_changed || !alive {
-        spawn_listener(backend, listener, state, device_name)?;
+        spawn_and_finish(backend, listener, state, device_name)?;
         return Ok(());
     }
 
@@ -906,14 +983,9 @@ fn reconcile_listener(
             // (Re)apply volume and mute whenever the stream or settings change.
             if state.applied_stream_index != Some(stream.index)
                 || state.applied_volume != Some(listener.volume)
+                || state.applied_muted != Some(listener.muted)
             {
-                backend.set_stream_volume(stream.index, listener.volume)?;
-                state.applied_stream_index = Some(stream.index);
-                state.applied_volume = Some(listener.volume);
-            }
-            if state.applied_muted != Some(listener.muted) {
-                backend.set_stream_mute(stream.index, listener.muted)?;
-                state.applied_muted = Some(listener.muted);
+                apply_stream_settings(backend, listener, state, stream.index)?;
             }
             state.just_restarted = false;
             state.restarted_at = None;
@@ -933,8 +1005,7 @@ fn reconcile_listener(
                 state.status = Some(ListenerStatus::Connecting);
                 Ok(())
             } else {
-                spawn_listener(backend, listener, state, device_name)?;
-                Ok(())
+                spawn_and_finish(backend, listener, state, device_name)
             }
         }
         None => {
@@ -947,8 +1018,7 @@ fn reconcile_listener(
                 state.status = Some(ListenerStatus::Connecting);
                 Ok(())
             } else {
-                spawn_listener(backend, listener, state, device_name)?;
-                Ok(())
+                spawn_and_finish(backend, listener, state, device_name)
             }
         }
     }
@@ -981,6 +1051,58 @@ fn spawn_listener(
     state.restarted_at = Some(Instant::now());
     state.reset_applied();
     state.status = Some(ListenerStatus::Connecting);
+    Ok(())
+}
+
+/// Spawn the loopback and give PipeWire a short moment to create its playback
+/// stream, applying volume and mute as soon as it exists. This keeps the
+/// window in which a fresh stream might still run at its default 100% volume
+/// as short as possible when a movie is already playing.
+fn spawn_and_finish(
+    backend: &mut dyn AudioBackend,
+    listener: &Listener,
+    state: &mut ListenerState,
+    device_name: &str,
+) -> Result<()> {
+    spawn_listener(backend, listener, state, device_name)?;
+    let expected = format!("output.{}", listener.loopback_name());
+    let deadline = Instant::now() + std::time::Duration::from_millis(400);
+    loop {
+        if let Ok(streams) = backend.list_streams() {
+            if let Some(stream) = streams.iter().find(|stream| {
+                stream.node_name.as_deref() == Some(expected.as_str())
+                    && stream.sink_name.as_deref() == Some(device_name)
+            }) {
+                if apply_stream_settings(backend, listener, state, stream.index).is_ok() {
+                    state.just_restarted = false;
+                    state.restarted_at = None;
+                    state.status = Some(ListenerStatus::Active {
+                        stream_index: stream.index,
+                    });
+                }
+                return Ok(());
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Write the listener's volume and mute state to `stream_index` and remember
+/// what was applied.
+fn apply_stream_settings(
+    backend: &mut dyn AudioBackend,
+    listener: &Listener,
+    state: &mut ListenerState,
+    stream_index: u32,
+) -> Result<()> {
+    backend.set_stream_volume(stream_index, listener.volume)?;
+    backend.set_stream_mute(stream_index, listener.muted)?;
+    state.applied_stream_index = Some(stream_index);
+    state.applied_volume = Some(listener.volume);
+    state.applied_muted = Some(listener.muted);
     Ok(())
 }
 
@@ -1298,6 +1420,7 @@ mod tests {
         f.engine.tick(); // recreates the mix sink and respawns loopbacks
         assert!(f.mock.mix_present());
         assert_eq!(f.mock.default_sink().as_deref(), Some("duet_mix"));
+        assert_eq!(f.mock.mix_volume(), Some(100), "master volume is reapplied");
         f.engine.tick();
         let snap = f.engine.snapshot();
         assert!(snap.session.running);
@@ -1360,6 +1483,84 @@ mod tests {
         assert!(snap.all_listeners_active());
         assert_eq!(mock.loopbacks().len(), 2);
         engine.stop().unwrap();
+    }
+
+    #[test]
+    fn notices_are_persistent_until_cleared() {
+        let mut f = fixture();
+        assert!(f.engine.snapshot().notice.is_none());
+        f.engine
+            .report("Could not start Movie Night: simulated failure");
+        // Periodic ticks keep running, but the message stays until a new action.
+        f.engine.tick();
+        assert_eq!(
+            f.engine.snapshot().notice.as_deref(),
+            Some("Could not start Movie Night: simulated failure")
+        );
+        f.engine.clear_notice();
+        assert!(f.engine.snapshot().notice.is_none());
+    }
+
+    #[test]
+    fn every_listener_is_driven_only_by_its_own_volume() {
+        let mut f = fixture();
+        f.engine.start().unwrap();
+        f.engine.tick();
+        f.engine.set_listener_volume("a", 10);
+        f.engine.set_listener_volume("b", 90);
+        assert_eq!(f.mock.duet_stream("duet_a").unwrap().volume, Some(10));
+        assert_eq!(f.mock.duet_stream("duet_b").unwrap().volume, Some(90));
+        f.engine.set_listener_muted("b", true);
+        assert!(!f.mock.duet_stream("duet_a").unwrap().muted);
+        assert!(f.mock.duet_stream("duet_b").unwrap().muted);
+    }
+
+    #[test]
+    fn session_can_leave_the_default_output_alone() {
+        let backend = MockBackend::new(two_bt_devices());
+        let mock = backend.handle();
+        let mut config = AppConfig::default();
+        {
+            let profile = config.active_profile_mut();
+            profile.use_as_default_sink = false;
+            profile.listeners[0].device = Some("bluez_output.AA.1".into());
+            profile.listeners[1].device = Some("bluez_output.BB.1".into());
+        }
+        let mut engine = Engine::new(Box::new(backend), config, None, None);
+        engine.tick();
+        let playing = mock.add_stream("mpv", "bluez_output.AA.1");
+        engine.start().unwrap();
+        engine.tick();
+        assert_eq!(mock.default_sink().as_deref(), Some("bluez_output.AA.1"));
+        assert_eq!(
+            mock.stream(playing).unwrap().sink_name.as_deref(),
+            Some("bluez_output.AA.1"),
+            "existing streams stay where they are when Duet does not take over the default"
+        );
+        assert_eq!(mock.loopbacks().len(), 2);
+        engine.stop().unwrap();
+        assert_eq!(mock.default_sink().as_deref(), Some("bluez_output.AA.1"));
+        assert!(!mock.mix_present());
+        assert!(mock.loopbacks().is_empty());
+    }
+
+    #[test]
+    fn stop_falls_back_to_wired_output_when_previous_default_disappeared() {
+        let mut f = fixture();
+        f.engine.start().unwrap();
+        f.engine.tick();
+        let playing = f.mock.add_stream("mpv", "duet_mix");
+        f.mock.remove_device("bluez_output.AA.1");
+        f.engine.stop().unwrap();
+        let snap = f.engine.snapshot();
+        assert_eq!(
+            snap.default_sink.as_deref(),
+            Some("alsa_output.builtin.analog-stereo")
+        );
+        assert_eq!(
+            f.mock.stream(playing).unwrap().sink_name.as_deref(),
+            Some("alsa_output.builtin.analog-stereo")
+        );
     }
 
     #[test]

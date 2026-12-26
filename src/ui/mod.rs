@@ -286,6 +286,11 @@ fn hero_text(snapshot: &Snapshot) -> (String, String) {
             "Let’s set up your headphones".to_string(),
             "Pick a headphone for each listener, then press Start Movie Night.".to_string(),
         )
+    } else if assigned < total {
+        (
+            "Almost ready".to_string(),
+            "Assign a headphone to every listener, then press Start Movie Night.".to_string(),
+        )
     } else if all_connected {
         let names = join_names(&names);
         (

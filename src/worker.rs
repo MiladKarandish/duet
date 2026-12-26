@@ -35,8 +35,12 @@ pub enum EngineCommand {
     Quit,
 }
 
-/// Apply one command to the engine. Errors become user-facing notices.
+/// Apply one command to the engine. Errors become sticky user-facing notices
+/// that stay visible until the next user action.
 pub fn handle_command(engine: &mut Engine, command: EngineCommand) {
+    if !matches!(command, EngineCommand::Refresh | EngineCommand::Quit) {
+        engine.clear_notice();
+    }
     match command {
         EngineCommand::Start => {
             if let Err(err) = engine.start() {
