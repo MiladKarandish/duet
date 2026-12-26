@@ -949,6 +949,7 @@ mod tests {
             warnings: Vec::new(),
             notice: None,
             app_streams: Vec::new(),
+            calibration_playing: false,
         }
     }
 

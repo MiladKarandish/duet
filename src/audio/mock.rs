@@ -359,6 +359,17 @@ impl AudioBackend for MockBackend {
         Ok(())
     }
 
+    fn start_calibration_track(&mut self, _target_sink: &str, path: &Path) -> Result<()> {
+        self.state
+            .lock()
+            .unwrap()
+            .played_files
+            .push(path.to_path_buf());
+        Ok(())
+    }
+
+    fn stop_calibration_track(&mut self) {}
+
     fn cleanup_stale(&mut self) -> Result<Vec<String>> {
         let mut state = self.state.lock().unwrap();
         let mut notes = Vec::new();

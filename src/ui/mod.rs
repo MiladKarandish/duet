@@ -1,5 +1,6 @@
 //! GTK4 + libadwaita front-end for Duet.
 
+mod calibrate;
 mod card;
 
 use std::cell::{Cell, RefCell};
@@ -110,6 +111,8 @@ struct App {
     /// The phone-remote HTTP server, present only while the user has switched
     /// it on. Dropping it closes the listening socket.
     remote: RefCell<Option<RemoteServer>>,
+    /// The open flash-&-click calibration wizard, if any.
+    calibration_ui: RefCell<Option<Rc<calibrate::CalibrationUi>>>,
 }
 
 impl App {
@@ -153,6 +156,18 @@ impl App {
         self.remote.borrow_mut().take();
     }
 
+    fn calibration_ui(&self) -> Option<Rc<calibrate::CalibrationUi>> {
+        self.calibration_ui.borrow().clone()
+    }
+
+    fn set_calibration_ui(&self, ui: Rc<calibrate::CalibrationUi>) {
+        *self.calibration_ui.borrow_mut() = Some(ui);
+    }
+
+    fn clear_calibration_ui(&self) {
+        self.calibration_ui.borrow_mut().take();
+    }
+
     /// Keep the menu label honest about whether the phone remote is listening.
     fn refresh_remote_menu(&self) {
         let text = if self.remote_enabled() {
@@ -170,6 +185,10 @@ impl App {
         // Keep the phone remote's view of the engine current.
         if let Some(server) = self.remote.borrow().as_ref() {
             server.update_from_snapshot(&snapshot);
+        }
+        // Forward live snapshots to the calibration wizard while it is open.
+        if let Some(ui) = self.calibration_ui() {
+            ui.on_snapshot(&snapshot);
         }
         self.refresh_remote_menu();
         let w = &self.widgets;
@@ -1498,6 +1517,10 @@ fn build_app(
         "Restart every headphone audio path (fixes stuck or drifting sound)",
     ));
     let item_sync = menu_item("preferences-desktop-balance-symbolic", "Lip Sync…");
+    let item_calibrate = menu_item("video-display-symbolic", "Calibrate Sync…");
+    item_calibrate.set_tooltip_text(Some(
+        "Line each listener's click up with a flashing screen and save their delay",
+    ));
     let sep2 = gtk::Separator::new(gtk::Orientation::Horizontal);
     let item_about = menu_item("help-about-symbolic", "About Duet");
     let item_quit = menu_item("application-exit-symbolic", "Quit");
@@ -1509,6 +1532,7 @@ fn build_app(
     menu_box.append(&item_remote);
     menu_box.append(&item_resync);
     menu_box.append(&item_sync);
+    menu_box.append(&item_calibrate);
     menu_box.append(&sep2);
     menu_box.append(&item_about);
     menu_box.append(&item_quit);
@@ -1571,6 +1595,7 @@ fn build_app(
             updating: Cell::new(false),
         },
         remote: RefCell::new(None),
+        calibration_ui: RefCell::new(None),
     });
 
     // ---- Signals: hero -----------------------------------------------------
@@ -1741,6 +1766,15 @@ fn build_app(
     {
         let app = Rc::clone(&app);
         let popover = menu_popover.clone();
+        item_calibrate.connect_clicked(move |_| {
+            popover.popdown();
+            let app_dialog = Rc::clone(&app);
+            calibrate::show_calibration_dialog(&app_dialog);
+        });
+    }
+    {
+        let app = Rc::clone(&app);
+        let popover = menu_popover.clone();
         item_about.connect_clicked(move |_| {
             popover.popdown();
             let app_dialog = Rc::clone(&app);
@@ -1810,11 +1844,21 @@ fn build_app(
         }
         gio::prelude::ActionMapExt::add_action(&group, &resync);
 
+        let calibrate_action = gio::SimpleAction::new("calibrate", None);
+        {
+            let app = Rc::clone(&app);
+            calibrate_action.connect_activate(move |_, _| {
+                calibrate::show_calibration_dialog(&app);
+            });
+        }
+        gio::prelude::ActionMapExt::add_action(&group, &calibrate_action);
+
         app.window.insert_action_group("win", Some(&group));
         application.set_accels_for_action("win.toggle-session", &["<Control>Return"]);
         application.set_accels_for_action("win.test-tone", &["<Control>t"]);
         application.set_accels_for_action("win.lip-sync", &["<Control>l"]);
         application.set_accels_for_action("win.resync", &["<Control>r"]);
+        application.set_accels_for_action("win.calibrate", &["<Control><Shift>c"]);
     }
 
     app
@@ -1870,6 +1914,16 @@ fn present_window(
                 }
             }
             show_remote_dialog(&app);
+            glib::ControlFlow::Break
+        });
+    }
+
+    // Development / documentation helper: open the calibration wizard shortly
+    // after launch so it can be inspected/screenshotted (DUET_OPEN_CALIBRATE=1).
+    if std::env::var_os("DUET_OPEN_CALIBRATE").is_some() {
+        let app = Rc::clone(&app);
+        let _ = glib::timeout_add_local(Duration::from_millis(900), move || {
+            calibrate::show_calibration_dialog(&app);
             glib::ControlFlow::Break
         });
     }

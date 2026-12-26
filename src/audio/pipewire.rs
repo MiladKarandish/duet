@@ -18,6 +18,7 @@ use crate::model::{DeviceInfo, DeviceKind};
 pub struct PipeWireBackend {
     loopbacks: HashMap<String, Child>,
     tone_children: Vec<Child>,
+    calibration_child: Option<Child>,
 }
 
 impl Default for PipeWireBackend {
@@ -31,6 +32,7 @@ impl PipeWireBackend {
         Self {
             loopbacks: HashMap::new(),
             tone_children: Vec::new(),
+            calibration_child: None,
         }
     }
 
@@ -48,6 +50,10 @@ impl Drop for PipeWireBackend {
         }
         for mut child in self.tone_children.drain(..) {
             let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(mut child) = self.calibration_child.take() {
+            terminate_pid(child.id());
             let _ = child.wait();
         }
     }
@@ -465,6 +471,28 @@ impl AudioBackend for PipeWireBackend {
             .context("could not start `pw-play` (is PipeWire installed?)")?;
         self.tone_children.push(child);
         Ok(())
+    }
+
+    fn start_calibration_track(&mut self, target_sink: &str, path: &Path) -> Result<()> {
+        self.stop_calibration_track();
+        let child = Command::new("pw-play")
+            .args(["--latency", "20ms", "--target", target_sink])
+            .arg(path)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("could not start `pw-play` for calibration (is PipeWire installed?)")?;
+        self.calibration_child = Some(child);
+        Ok(())
+    }
+
+    fn stop_calibration_track(&mut self) {
+        if let Some(mut child) = self.calibration_child.take() {
+            terminate_pid(child.id());
+            let _ = child.wait();
+        }
     }
 
     fn cleanup_stale(&mut self) -> Result<Vec<String>> {

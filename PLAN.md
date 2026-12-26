@@ -127,8 +127,10 @@ stays device-agnostic.
   shows the per-listener totals, copies the mpv `--audio-delay=-<seconds>`
   command, and can launch a movie in mpv with that offset applied; it also
   gives the VLC Track Synchronization value. When no latency is reported for a
-  Bluetooth output, Duet assumes 150 ms and says so. A "flash & click"
-  acoustic calibration to refine the reported value remains future work.
+  Bluetooth output, Duet assumes 150 ms and says so. The **Calibrate Sync…**
+  wizard adds a by-ear flash-&-click calibration against each listener's own
+  delay slider; a microphone/loopback-measured latency pass remains future
+  work.
 - **Drift:** PipeWire resamples non-clock-driving sinks to the graph clock;
   loopback delay stays constant. A "re-sync" action restarts the loopbacks if
   drift is ever audible.
@@ -358,7 +360,18 @@ Life Note 3i path compensates for the LDAC headset arriving later.
 - [x] “Re-sync Audio” (menu + `Ctrl+R`) restarts both loopback paths
 - [x] In-app shortcuts: `Ctrl+Return` toggle session, `Ctrl+T` test tone,
       `Ctrl+L` Lip Sync dialog
-- [ ] Flash & click acoustic calibration (measured perceived latency)
+- [x] Flash-&-click calibration wizard: full **Calibrate Sync…** dialog with
+      a high-contrast flash stage and a 45-click low-latency (`pw-play
+      --latency 20ms`) click track. Schedule offset derives from reported link
+      latencies plus headroom (never current delays, so reruns don’t creep);
+      each listener drags a 0–600 ms slider/±5 ms steppers for their own delay,
+      debounced and saved through the normal engine; the player offset line
+      updates live. Starts Movie Night temporarily when needed and restores it
+      on close; stops/reaps the `pw-play` child when finished or closed; test
+      tone stops calibration first. 98 tests cover track synthesis, stable
+      target/feasibility edge cases, and engine start/stop/session cleanup.
+      Live GUI test drove Start → auto-start → click process → delay save →
+      offset update → close cleanup.
 
 ### Phase 4 — Depth (v0.3+)
 - [x] Distribution basics: `scripts/package.sh` builds `.deb` + `.tar.gz`;
@@ -416,7 +429,7 @@ Multi-listener support was verified with the mock audio backend (4 paths with
 independent volumes/mutes/delays, resync, live add/remove, 4-listener cap) and
 in an isolated `--demo` window (2- and 4-card 2×2 layouts); a temporary live
 session also ran 3 real outputs at once (Space One + HDMI + analog, with
-independent volumes, mute and delays); 95 unit tests pass.
+independent volumes, mute and delays); 98 unit tests pass (96 without GUI).
 Real 3–4 headset testing is limited by hardware: the test machine has one
 Bluetooth adapter, and 3–4 simultaneous A2DP links on one adapter are not a
 supported/stable configuration (see README hardware note); wired outputs can

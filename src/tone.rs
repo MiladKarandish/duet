@@ -33,6 +33,17 @@ fn fade_envelope(t: f64, len: f64) -> f64 {
     }
 }
 
+/// Flash-&-click calibration click track: one clean click every
+/// [`CALIBRATION_INTERVAL_MS`] after a short lead-in so the playback stream
+/// has settled. Long enough for up to four people to adjust their delays.
+pub const CALIBRATION_LEAD_IN_MS: u32 = 1_200;
+pub const CALIBRATION_INTERVAL_MS: u32 = 1_200;
+pub const CALIBRATION_CLICK_COUNT: u32 = 45;
+pub const CALIBRATION_TRACK_DURATION_MS: u32 = 55_500;
+const CALIBRATION_CLICK_LEN_S: f64 = 0.030;
+const CALIBRATION_CLICK_HZ: f64 = 1_000.0;
+const CALIBRATION_AMPLITUDE: f64 = 0.25;
+
 /// Mono samples for the sync test tone.
 pub fn test_tone_mono() -> Vec<i16> {
     let total = (SAMPLE_RATE as f64 * TONE_DURATION_S) as usize;
@@ -49,6 +60,44 @@ pub fn test_tone_mono() -> Vec<i16> {
         }
     }
     samples
+}
+
+/// Mono samples for the calibration click track (silence between clicks).
+pub fn calibration_track_mono() -> Vec<i16> {
+    let total = (SAMPLE_RATE as f64 * CALIBRATION_TRACK_DURATION_MS as f64 / 1000.0) as usize;
+    let mut samples = vec![0i16; total];
+    let len = (CALIBRATION_CLICK_LEN_S * SAMPLE_RATE as f64) as usize;
+    for click in 0..CALIBRATION_CLICK_COUNT {
+        let start_ms =
+            CALIBRATION_LEAD_IN_MS as u64 + click as u64 * CALIBRATION_INTERVAL_MS as u64;
+        let first = (start_ms as f64 / 1000.0 * SAMPLE_RATE as f64) as usize;
+        for i in 0..len {
+            let t = i as f64 / SAMPLE_RATE as f64;
+            let value = (2.0 * PI * CALIBRATION_CLICK_HZ * t).sin()
+                * fade_envelope(t, CALIBRATION_CLICK_LEN_S)
+                * CALIBRATION_AMPLITUDE;
+            if let Some(slot) = samples.get_mut(first + i) {
+                *slot = (value * i16::MAX as f64) as i16;
+            }
+        }
+    }
+    samples
+}
+
+/// 16-bit PCM WAV bytes for the calibration click track.
+pub fn calibration_track_wav() -> Vec<u8> {
+    wav_from_mono(&calibration_track_mono())
+}
+
+/// Write the calibration click track to `path` (creating parent directories).
+pub fn write_calibration_track(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    fs::write(path, calibration_track_wav())
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(())
 }
 
 /// 16-bit PCM WAV bytes for a mono signal (duplicated to stereo).
@@ -155,6 +204,38 @@ mod tests {
         // Fade-in starts at zero, so the very first sample of a tick is small.
         let first = (TICK_STARTS_S[0] * SAMPLE_RATE as f64) as usize;
         assert!(mono[first].unsigned_abs() < 500);
+    }
+
+    #[test]
+    fn calibration_track_has_evenly_spaced_clean_clicks() {
+        let mono = calibration_track_mono();
+        let expected =
+            (SAMPLE_RATE as f64 * CALIBRATION_TRACK_DURATION_MS as f64 / 1000.0) as usize;
+        assert_eq!(mono.len(), expected);
+        let click_len = (CALIBRATION_CLICK_LEN_S * SAMPLE_RATE as f64) as usize;
+        for k in 0..CALIBRATION_CLICK_COUNT {
+            let start_ms =
+                CALIBRATION_LEAD_IN_MS as u64 + k as u64 * CALIBRATION_INTERVAL_MS as u64;
+            let first = (start_ms as f64 / 1000.0 * SAMPLE_RATE as f64) as usize;
+            let burst = &mono[first..first + click_len];
+            assert!(
+                burst.iter().any(|s| s.unsigned_abs() > 5_000),
+                "click {k} should be audible"
+            );
+            assert!(
+                mono[first - 100..first].iter().all(|&s| s == 0),
+                "click {k} should start from silence"
+            );
+        }
+        // Quiet after the final click through the end of the track.
+        let last_start = (CALIBRATION_LEAD_IN_MS as u64
+            + (CALIBRATION_CLICK_COUNT as u64 - 1) * CALIBRATION_INTERVAL_MS as u64)
+            .saturating_add(200) as usize
+            * SAMPLE_RATE as usize
+            / 1000;
+        assert!(mono[last_start..].iter().all(|&s| s == 0));
+        let peak = mono.iter().map(|s| s.unsigned_abs()).max().unwrap();
+        assert!(peak > 5_000 && peak < 12_000, "peak {peak}");
     }
 
     #[test]

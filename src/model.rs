@@ -459,6 +459,53 @@ pub fn recommended_audio_delay_ms(profile: &Profile, devices: &[DeviceInfo]) -> 
     slowest
 }
 
+/// Extra target headroom used by the flash-&-click calibration wizard so every
+/// listener can align by adding delay within the 0–[`MAX_DELAY_MS`] range.
+pub const CALIBRATION_HEADROOM_MS: u32 = 250;
+/// Keep this much of each listener's delay range free for real-world timing
+/// slack (display/scanout, audio stream startup) at the top of the range.
+const CALIBRATION_DELAY_MARGIN_MS: u32 = 40;
+/// Smallest workable gap above the slowest reported link latency.
+const CALIBRATION_MIN_GAP_MS: u32 = 80;
+
+/// Delay (in milliseconds) between the scheduled click and the visual flash
+/// for the calibration wizard. The target is derived from reported link
+/// latencies, never from current delay values, so running calibration again
+/// lands on the same target instead of creeping upward.
+///
+/// Returns `None` when no listener has a connected headphone, or when the
+/// reported link latencies cannot fit inside the per-listener 0–600 ms delay
+/// range (e.g. a very slow wired path paired with a very slow Bluetooth path).
+pub fn calibration_schedule_offset_ms(profile: &Profile, devices: &[DeviceInfo]) -> Option<u32> {
+    let mut max_link: Option<u32> = None;
+    let mut min_feasible_path: Option<u32> = None;
+    for listener in &profile.listeners {
+        let Some(device) = listener
+            .device
+            .as_deref()
+            .and_then(|name| devices.iter().find(|device| device.sink_name == name))
+        else {
+            continue;
+        };
+        let link = listener_link_delay_ms(device);
+        max_link = Some(max_link.map_or(link, |current| current.max(link)));
+        let feasible = link.saturating_add(MAX_DELAY_MS);
+        min_feasible_path =
+            Some(min_feasible_path.map_or(feasible, |current| current.min(feasible)));
+    }
+    let max_link = max_link?;
+    let min_feasible = min_feasible_path?;
+    let ceiling = min_feasible.saturating_sub(CALIBRATION_DELAY_MARGIN_MS);
+    if ceiling.saturating_sub(max_link) < CALIBRATION_MIN_GAP_MS {
+        return None;
+    }
+    Some(
+        max_link
+            .saturating_add(CALIBRATION_HEADROOM_MS)
+            .min(ceiling),
+    )
+}
+
 /// Effective player-side audio advance in milliseconds: the slowest path's
 /// recommended latency plus the profile's stored fine tuning. May be negative
 /// when the user chose to delay audio relative to the picture.
@@ -510,6 +557,65 @@ mod tests {
             is_default: false,
             transport_delay_ms,
         }
+    }
+
+    #[test]
+    fn calibration_target_is_stable_and_fits_the_delay_range() {
+        let mut profile = Profile::default();
+        profile.listeners[0].device = Some("bluez_output.AA.1".into());
+        profile.listeners[1].device = Some("bluez_output.BB.1".into());
+        profile.listeners.push(Listener::new("c", "Wired"));
+        profile.listeners[2].device = Some("alsa_output.analog".into());
+        let devices = vec![
+            test_device("bluez_output.AA.1", DeviceKind::Bluetooth, Some(150)),
+            test_device("bluez_output.BB.1", DeviceKind::Bluetooth, Some(150)),
+            test_device("alsa_output.analog", DeviceKind::Wired, None),
+        ];
+        // max link 150 + 250 ms headroom = 400 ms, independent of current delays.
+        assert_eq!(
+            calibration_schedule_offset_ms(&profile, &devices),
+            Some(400)
+        );
+        for (listener, delay) in profile.listeners.iter_mut().zip([0, 150, 600]) {
+            listener.delay_ms = delay;
+        }
+        assert_eq!(
+            calibration_schedule_offset_ms(&profile, &devices),
+            Some(400)
+        );
+
+        // Wired only: no link latency, still gets a positive flash delay.
+        let mut wired = Profile::default();
+        wired.listeners[0].device = Some("alsa_output.analog".into());
+        wired.listeners[1].device = None;
+        assert_eq!(
+            calibration_schedule_offset_ms(
+                &wired,
+                &[test_device("alsa_output.analog", DeviceKind::Wired, None)]
+            ),
+            Some(250)
+        );
+
+        // A very slow reported Bluetooth link beside wired (cap 600 ms) leaves
+        // too little room above the slowest link.
+        let mut mismatched = Profile::default();
+        mismatched.listeners[0].device = Some("bluez_output.SLOW.1".into());
+        mismatched.listeners[1].device = Some("alsa_output.analog".into());
+        assert_eq!(
+            calibration_schedule_offset_ms(
+                &mismatched,
+                &[
+                    test_device("bluez_output.SLOW.1", DeviceKind::Bluetooth, Some(560)),
+                    test_device("alsa_output.analog", DeviceKind::Wired, None),
+                ]
+            ),
+            None
+        );
+
+        // No connected headphone at all.
+        let mut empty = Profile::default();
+        empty.listeners[0].device = Some("bluez_output.GONE.1".into());
+        assert_eq!(calibration_schedule_offset_ms(&empty, &devices), None);
     }
 
     #[test]

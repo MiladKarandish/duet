@@ -85,6 +85,8 @@ pub struct Snapshot {
     pub notice: Option<String>,
     /// Non-Duet apps currently producing audio, with their routing state.
     pub app_streams: Vec<AppStreamView>,
+    /// True while the calibration click track is playing into the mix sink.
+    pub calibration_playing: bool,
 }
 
 /// One app in the per-app routing dialog (aggregated by application name).
@@ -162,6 +164,8 @@ pub struct Engine {
     mix_sink_present: bool,
     /// Latest snapshot of non-Duet playback streams (updated while running).
     app_streams: Vec<StreamInfo>,
+    /// True while the flash-&-click calibration track is playing.
+    calibration_playing: bool,
     session: Option<SessionState>,
     /// Sticky message from the last user action (e.g. a failed start).
     notice: Option<String>,
@@ -188,6 +192,7 @@ impl Engine {
             default_sink: None,
             mix_sink_present: false,
             app_streams: Vec::new(),
+            calibration_playing: false,
             session: None,
             notice: None,
             tick_error: None,
@@ -300,6 +305,7 @@ impl Engine {
                 .or_else(|| self.tick_error.clone())
                 .or_else(|| self.config_error.clone()),
             app_streams,
+            calibration_playing: self.calibration_playing,
         }
     }
 
@@ -635,6 +641,7 @@ impl Engine {
 
     /// End the session, restoring the previous default sink and streams.
     pub fn stop(&mut self) -> Result<()> {
+        self.stop_calibration_tone();
         let Some(mut session) = self.session.take() else {
             return Ok(());
         };
@@ -1136,9 +1143,40 @@ impl Engine {
         if !self.mix_sink_present {
             return Err(anyhow!("the Duet mix sink is not available right now"));
         }
+        self.stop_calibration_tone();
         let path = config::cache_dir().join("test-tone.wav");
         tone::write_test_tone(&path)?;
         self.backend.play_file(MIX_SINK_NAME, &path)
+    }
+
+    /// Start the flash-&-click calibration click track through the running
+    /// session's mix sink. The wizard starts a session first if needed.
+    pub fn start_calibration_tone(&mut self) -> Result<()> {
+        let path = config::cache_dir().join("calibration-track.wav");
+        self.start_calibration_tone_from(path)
+    }
+
+    fn start_calibration_tone_from(&mut self, path: PathBuf) -> Result<()> {
+        if self.session.is_none() {
+            return Err(anyhow!(
+                "start Movie Night before playing the calibration sound"
+            ));
+        }
+        if !self.mix_sink_present {
+            return Err(anyhow!("the Duet mix sink is not available right now"));
+        }
+        tone::write_calibration_track(&path)?;
+        self.backend.start_calibration_track(MIX_SINK_NAME, &path)?;
+        self.calibration_playing = true;
+        Ok(())
+    }
+
+    /// Stop the calibration click track if it is playing.
+    pub fn stop_calibration_tone(&mut self) {
+        if self.calibration_playing {
+            self.backend.stop_calibration_track();
+            self.calibration_playing = false;
+        }
     }
 }
 
@@ -2494,6 +2532,56 @@ mod tests {
         assert!(mock.loopbacks().contains_key("duet_c"));
 
         engine.stop().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn calibration_track_requires_session_and_tracks_playing_state() {
+        let mut f = fixture();
+        let dir = std::env::temp_dir().join(format!(
+            "duet-calibration-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("calibration-track.wav");
+
+        f.engine.tick();
+        assert!(!f.engine.snapshot().calibration_playing);
+        assert!(f.engine.start_calibration_tone_from(path.clone()).is_err());
+        assert!(!path.exists());
+
+        f.engine.start().unwrap();
+        f.engine.tick();
+        f.engine.start_calibration_tone_from(path.clone()).unwrap();
+        assert!(path.is_file());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            (crate::tone::CALIBRATION_TRACK_DURATION_MS as u64)
+                * (crate::tone::SAMPLE_RATE as u64)
+                * 4
+                / 1000
+                + 44
+        );
+        assert!(f.engine.snapshot().calibration_playing);
+        assert!(f.mock.played_files().iter().any(|played| played == &path));
+        f.engine.tick();
+        assert!(f.engine.snapshot().calibration_playing);
+
+        // Playing the test tone stops the calibration track first.
+        f.engine.play_test_tone().unwrap();
+        assert!(!f.engine.snapshot().calibration_playing);
+
+        f.engine.start_calibration_tone_from(path.clone()).unwrap();
+        f.engine.tick();
+        assert!(f.engine.snapshot().calibration_playing);
+        f.engine.stop().unwrap();
+        assert!(!f.engine.snapshot().calibration_playing);
+        assert!(f.mock.loopbacks().is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

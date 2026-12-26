@@ -33,6 +33,8 @@ pub enum EngineCommand {
     RenameProfile { id: String, name: String },
     DeleteProfile { id: String },
     PlayTestTone,
+    StartCalibrationTone,
+    StopCalibrationTone,
     AdjustLipSyncTrim { delta_ms: i32 },
     SetAppIncluded { app_name: String, included: bool },
     Resync,
@@ -89,6 +91,12 @@ pub fn handle_command(engine: &mut Engine, command: EngineCommand) {
                 engine.report(format!("Could not play the test tone: {err:#}"));
             }
         }
+        EngineCommand::StartCalibrationTone => {
+            if let Err(err) = engine.start_calibration_tone() {
+                engine.report(format!("Could not play the calibration sound: {err:#}"));
+            }
+        }
+        EngineCommand::StopCalibrationTone => engine.stop_calibration_tone(),
         EngineCommand::AdjustLipSyncTrim { delta_ms } => engine.adjust_lip_sync_trim(delta_ms),
         EngineCommand::SetAppIncluded { app_name, included } => {
             engine.set_app_included(&app_name, included);

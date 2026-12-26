@@ -96,6 +96,12 @@ pub trait AudioBackend: Send {
     /// Play an audio file into `target_sink` without blocking.
     fn play_file(&mut self, target_sink: &str, path: &Path) -> Result<()>;
 
+    /// Start the low-latency calibration click track into `target_sink`,
+    /// replacing any calibration track already running.
+    fn start_calibration_track(&mut self, target_sink: &str, path: &Path) -> Result<()>;
+    /// Stop the calibration click track if one is running.
+    fn stop_calibration_track(&mut self);
+
     /// Remove leftovers of a crashed session: stale `duet_*` loopback
     /// processes and the Duet mix sink. Returns human-readable notes.
     fn cleanup_stale(&mut self) -> Result<Vec<String>>;

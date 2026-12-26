@@ -37,6 +37,11 @@ built natively on PipeWire with a calm GTK4 / libadwaita interface.
   BlueZ (AVDTP `Delay`), recommends the exact player offset for the slowest
   path, copies the ready-made mpv command, and can launch a movie in mpv with
   `--audio-delay` already applied.
+- **Flash-&-click sync calibration** — **Calibrate Sync…** plays a steady click
+  track while a big stage flashes; each listener moves their own delay slider
+  until their click lands on the flash. Delays save straight to the profile and
+  the player offset updates automatically. Works for 1–4 listeners and starts
+  Movie Night temporarily if needed.
 - **Per-app routing** — **Playing Apps…** in the menu lists apps currently
   producing audio and lets you keep chosen ones out of Duet (they play directly
   to your usual output) or send them back through all headphones. Rules are
@@ -130,7 +135,8 @@ GitHub Release.
    swallowing the audio.
 3. Hit **Test tone** and tune each listener's **Sync delay** until the ticks
    land together. Bluetooth usually lags a little; wiring one listener makes
-   syncing easy (delay the wired side).
+   syncing easy (delay the wired side). For a guided by-ear check against a
+   visual flash, use **Calibrate Sync…** (see below).
 4. Play your movie. Each person sets their own volume on their card; the master
    slider (and your media keys) control the whole mix.
 5. Press **End Movie Night** — or just close the window. Audio returns to the
@@ -138,7 +144,8 @@ GitHub Release.
    are removed.
 
 The header-bar menu holds **New / Rename / Delete Profile**, **Playing Apps…**,
-**Phone Remote…**, **Re-sync Audio**, **Lip Sync…**, **About** and **Quit**.
+**Phone Remote…**, **Re-sync Audio**, **Lip Sync…**, **Calibrate Sync…**,
+**About** and **Quit**.
 Closing the window (or `Ctrl+C` / `SIGTERM` in a terminal) always ends the
 session cleanly.
 
@@ -214,9 +221,38 @@ two halves separately:
 
   When a Bluetooth headset does not report a latency, Duet falls back to a
   typical 150 ms and says so. If audio ever drifts or gets stuck, **Re-sync
-  Audio** in the menu restarts both headphone paths without ending the session.
+  Audio** in the menu restarts every headphone path without ending the session.
 
 <img src="screenshots/lip-sync.png" alt="Duet Lip Sync dialog" width="560">
+
+### Flash-&-click calibration
+
+For a by-ear check against the picture itself, open **Calibrate Sync…** from
+the menu (or press `Ctrl+Shift+C`). Duet starts Movie Night automatically if it
+is not already running; closing the wizard restores the previous output.
+
+1. Make sure everyone can see the Duet window and is wearing their headphones.
+   Press **Start flash & click**. A click plays through the Duet mix every
+   1.2 s and a large stage flashes shortly after each click (the flash is
+   scheduled using the reported link latencies so every listener has room to
+   align within the 0–600 ms delay range).
+2. Each listener adjusts **their own row** — drag the slider for big steps or
+   use `−`/`+` for 5 ms steps. If the click sounds **before** the flash, add
+   delay; if it sounds **after** the flash, reduce delay. The delay is saved in
+   the active profile immediately and the offset line above the rows updates
+   live (e.g. `mpv --audio-delay=-0.400`).
+3. Stop when everyone is aligned (the 45-click/≈55 s track also stops by
+   itself; press Start again to repeat). Copy the new player offset from
+   **Lip Sync…** or launch mpv from there.
+
+This is a human by-ear calibration, not a microphone measurement: it starts
+from the link latency the headset reports to BlueZ and refines each listener's
+own delay against a shared visual reference. Using the same reported-latency
+target each time means re-running calibration stays stable instead of creeping.
+
+<p align="center">
+  <img src="screenshots/calibrate.png" alt="Duet Calibrate Sync dialog with flash stage and per-listener delay sliders" width="560">
+</p>
 
 ### Phone remote
 
@@ -266,6 +302,7 @@ network and only enable the remote on networks you trust.
 | `Ctrl+Return` | Start / End Movie Night |
 | `Ctrl+T` | Play the test tone |
 | `Ctrl+L` | Open the Lip Sync dialog |
+| `Ctrl+Shift+C` | Open the Calibrate Sync wizard |
 | `Ctrl+R` | Re-sync the headphone audio paths |
 
 Per-app routing lives in **Duet menu → Playing Apps…**: switch an app off to
@@ -377,9 +414,10 @@ src/audio/parse.rs    pure parsers for pactl output (fixtures in tests)
 src/audio/pipewire.rs real backend (pactl, pw-cli, pw-dump, pw-loopback, pw-play)
 src/audio/mock.rs     in-memory backend for engine tests and --demo
 src/engine.rs         session state machine (start/stop/reconcile/health)
-src/tone.rs           generated sync test tone (WAV)
+src/tone.rs           generated sync test tone + calibration click track (WAV)
 src/worker.rs         engine worker thread bridging UI ↔ engine
 src/ui/               GTK4/libadwaita window, listener cards, dialogs, CSS
+src/ui/calibrate.rs   flash-&-click sync calibration wizard
 src/demo.rs           simulated headphones for `duet --demo`
 data/                 desktop entry, icon, AppStream metainfo
 ```
@@ -392,12 +430,12 @@ data/                 desktop entry, icon, AppStream metainfo
   a bearer token for that listener's volume, mute and delay only, and should be
   kept private to your network. It is off by default and links die when you
   turn it off or quit Duet.
-- A “flash & click” acoustic calibration to refine device-reported latency,
-  tray/global desktop hotkeys and a cross-PC bridge are planned (see
-  [PLAN.md](PLAN.md)); voice effects are out of scope for now.
+- A microphone/loopback **measured** latency pass beyond the by-ear
+  flash-&-click wizard, tray/global desktop hotkeys and a cross-PC bridge are
+  planned (see [PLAN.md](PLAN.md)); voice effects are out of scope for now.
 - The lip-sync recommendation is only as good as the latency the headset
-  reports; wired outputs need no correction and Bluetooth headsets without a
-  report fall back to 150 ms.
+  reports and the by-ear calibration; wired outputs need no correction and
+  Bluetooth headsets without a report fall back to 150 ms.
 
 ## License
 
