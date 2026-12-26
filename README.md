@@ -1,5 +1,7 @@
 # Duet
 
+[![CI](https://github.com/MiladKarandish/duet/actions/workflows/ci.yml/badge.svg)](https://github.com/MiladKarandish/duet/actions/workflows/ci.yml)
+
 **Movie nights for two on Linux.** One PC, two pairs of headphones, separate
 volume for each person, and in-sync playback — built natively on PipeWire with
 a calm GTK4 / libadwaita interface.
@@ -144,7 +146,7 @@ hands the right value to mpv is planned for v0.2 — see [PLAN.md](PLAN.md).
 
 ```text
 duet                     Launch the GUI
-duet --demo              Launch the GUI with two simulated headphones (wired)
+duet --demo              Launch the GUI with two simulated headphones (no audio touched)
 duet start               Launch the GUI and start a session immediately
 duet start --headless    Run a session in the foreground until Ctrl+C
 duet start --demo        Launch the GUI in demo mode and start a demo session
