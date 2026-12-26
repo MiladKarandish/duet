@@ -82,6 +82,16 @@ pub struct Snapshot {
     pub session: SessionView,
     pub warnings: Vec<String>,
     pub notice: Option<String>,
+    /// Non-Duet apps currently producing audio, with their routing state.
+    pub app_streams: Vec<AppStreamView>,
+}
+
+/// One app in the per-app routing dialog (aggregated by application name).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppStreamView {
+    pub app_name: String,
+    /// True when this app is kept out of the Duet mix (plays directly).
+    pub excluded: bool,
 }
 
 impl Snapshot {
@@ -149,6 +159,8 @@ pub struct Engine {
     devices: Vec<DeviceInfo>,
     default_sink: Option<String>,
     mix_sink_present: bool,
+    /// Latest snapshot of non-Duet playback streams (updated while running).
+    app_streams: Vec<StreamInfo>,
     session: Option<SessionState>,
     /// Sticky message from the last user action (e.g. a failed start).
     notice: Option<String>,
@@ -174,6 +186,7 @@ impl Engine {
             devices: Vec::new(),
             default_sink: None,
             mix_sink_present: false,
+            app_streams: Vec::new(),
             session: None,
             notice: None,
             tick_error: None,
@@ -246,6 +259,29 @@ impl Engine {
             }
         }
 
+        let mut app_names: Vec<String> = Vec::new();
+        for stream in &self.app_streams {
+            let name = stream.app_name.trim().to_string();
+            if !name.is_empty()
+                && !app_names
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&name))
+            {
+                app_names.push(name);
+            }
+        }
+        app_names.sort_by_key(|name| name.to_ascii_lowercase());
+        let app_streams = app_names
+            .into_iter()
+            .map(|app_name| AppStreamView {
+                excluded: profile
+                    .excluded_apps
+                    .iter()
+                    .any(|excluded| excluded.eq_ignore_ascii_case(&app_name)),
+                app_name,
+            })
+            .collect();
+
         Snapshot {
             config: self.config.clone(),
             profile,
@@ -262,6 +298,7 @@ impl Engine {
                 .clone()
                 .or_else(|| self.tick_error.clone())
                 .or_else(|| self.config_error.clone()),
+            app_streams,
         }
     }
 
@@ -299,6 +336,7 @@ impl Engine {
         self.mix_sink_present = self.backend.mix_sink_present(MIX_SINK_NAME)?;
 
         let Some(mut session) = self.session.take() else {
+            self.app_streams.clear();
             return Ok(());
         };
         let result = self.reconcile(&mut session);
@@ -347,6 +385,33 @@ impl Engine {
         }
 
         let streams = self.backend.list_streams()?;
+        self.app_streams = streams
+            .iter()
+            .filter(|stream| !stream.is_duet)
+            .cloned()
+            .collect();
+
+        // Keep apps the user excluded out of the Duet mix (move them straight
+        // to the output Duet took over, or the fallback output).
+        if !profile.excluded_apps.is_empty() {
+            if let Some(outside) = self.outside_target(session) {
+                let to_move: Vec<u32> = streams
+                    .iter()
+                    .filter(|stream| {
+                        !stream.is_duet
+                            && stream.sink_name.as_deref() == Some(MIX_SINK_NAME)
+                            && profile
+                                .excluded_apps
+                                .iter()
+                                .any(|app| app.eq_ignore_ascii_case(stream.app_name.trim()))
+                    })
+                    .map(|stream| stream.index)
+                    .collect();
+                for index in to_move {
+                    let _ = self.backend.move_stream(index, &outside);
+                }
+            }
+        }
 
         // Forget listeners that were removed from the profile.
         let active_ids: Vec<String> = profile.listeners.iter().map(|l| l.id.clone()).collect();
@@ -455,12 +520,17 @@ impl Engine {
         let start_result = (|| -> Result<()> {
             if profile.use_as_default_sink {
                 self.backend.set_default_sink(MIX_SINK_NAME)?;
-                // Adopt whatever is already playing so the movie follows us.
+                // Adopt whatever is already playing so the movie follows us —
+                // except apps the user explicitly excluded from the Duet mix.
                 let streams = self.backend.list_streams()?;
-                for stream in streams
-                    .iter()
-                    .filter(|s| !s.is_duet && s.sink_name.as_deref() != Some(MIX_SINK_NAME))
-                {
+                for stream in streams.iter().filter(|s| {
+                    !s.is_duet
+                        && s.sink_name.as_deref() != Some(MIX_SINK_NAME)
+                        && !profile
+                            .excluded_apps
+                            .iter()
+                            .any(|app| app.eq_ignore_ascii_case(s.app_name.trim()))
+                }) {
                     // A stream that refuses to move is not fatal.
                     let _ = self.backend.move_stream(stream.index, MIX_SINK_NAME);
                 }
@@ -901,6 +971,64 @@ impl Engine {
             self.config.active_profile_mut().lip_sync_trim_ms = next;
             self.persist();
         }
+    }
+
+    /// Final output for streams that should bypass the Duet mix: the output
+    /// Duet took over at start, or a sensible fallback.
+    fn outside_target(&self, session: &SessionState) -> Option<String> {
+        session
+            .previous_default
+            .clone()
+            .filter(|sink| {
+                sink != MIX_SINK_NAME && self.devices.iter().any(|device| &device.sink_name == sink)
+            })
+            .or_else(|| fallback_default(&self.devices))
+    }
+
+    /// Include or exclude an application (by PipeWire application name) from
+    /// the Duet mix. Excluded apps play directly to the output Duet took over
+    /// instead of through both headphones. The rule is saved in the profile
+    /// and applied to currently playing streams immediately.
+    pub fn set_app_included(&mut self, app_name: &str, included: bool) {
+        let app = app_name.trim();
+        if app.is_empty() {
+            return;
+        }
+        {
+            let profile = self.config.active_profile_mut();
+            profile
+                .excluded_apps
+                .retain(|excluded| !excluded.eq_ignore_ascii_case(app));
+            if !included {
+                profile.excluded_apps.push(app.to_string());
+            }
+        }
+        self.persist();
+
+        if let Some(session) = self.session.as_ref() {
+            let outside = self.outside_target(session);
+            if let Ok(streams) = self.backend.list_streams() {
+                let matching: Vec<StreamInfo> = streams
+                    .iter()
+                    .filter(|stream| {
+                        !stream.is_duet && stream.app_name.trim().eq_ignore_ascii_case(app)
+                    })
+                    .cloned()
+                    .collect();
+                for stream in matching {
+                    if included {
+                        if stream.sink_name.as_deref() != Some(MIX_SINK_NAME) {
+                            let _ = self.backend.move_stream(stream.index, MIX_SINK_NAME);
+                        }
+                    } else if stream.sink_name.as_deref() == Some(MIX_SINK_NAME) {
+                        if let Some(outside) = &outside {
+                            let _ = self.backend.move_stream(stream.index, outside);
+                        }
+                    }
+                }
+            }
+        }
+        self.tick();
     }
 
     /// Restart every loopback of the running session. Useful if audio ever
@@ -1943,6 +2071,89 @@ mod tests {
         assert_ne!(f.mock.duet_stream("duet_b").unwrap().index, before_b);
         assert_eq!(f.mock.duet_stream("duet_b").unwrap().volume, Some(55));
         assert_eq!(f.mock.loopbacks()["duet_b"].delay_ms, 140);
+    }
+
+    #[test]
+    fn per_app_routing_moves_streams_and_persists_the_rule() {
+        let mut f = fixture();
+        f.engine.start().unwrap();
+        f.engine.tick();
+        let mpv = f.mock.add_stream("mpv", "duet_mix");
+        f.engine.tick();
+        assert_eq!(
+            f.engine
+                .snapshot()
+                .app_streams
+                .iter()
+                .map(|app| (app.app_name.as_str(), app.excluded))
+                .collect::<Vec<_>>(),
+            vec![("mpv", false)]
+        );
+
+        f.engine.set_app_included("mpv", false);
+        assert_eq!(
+            f.mock.stream(mpv).unwrap().sink_name.as_deref(),
+            Some("bluez_output.AA.1")
+        );
+        let saved = config::load_from(&f.config_path).unwrap();
+        assert_eq!(saved.active_profile().excluded_apps, vec!["mpv"]);
+        assert!(
+            f.engine
+                .snapshot()
+                .app_streams
+                .iter()
+                .find(|app| app.app_name == "mpv")
+                .unwrap()
+                .excluded
+        );
+
+        let mpv_again = f.mock.add_stream("mpv", "duet_mix");
+        f.engine.tick();
+        assert_eq!(
+            f.mock.stream(mpv_again).unwrap().sink_name.as_deref(),
+            Some("bluez_output.AA.1")
+        );
+
+        f.engine.set_app_included("mpv", true);
+        assert_eq!(
+            f.mock.stream(mpv_again).unwrap().sink_name.as_deref(),
+            Some("duet_mix")
+        );
+        assert!(config::load_from(&f.config_path)
+            .unwrap()
+            .active_profile()
+            .excluded_apps
+            .is_empty());
+    }
+
+    #[test]
+    fn start_does_not_adopt_excluded_apps() {
+        let backend = MockBackend::new(two_bt_devices());
+        let mock = backend.handle();
+        let mut config = AppConfig::default();
+        {
+            let profile = config.active_profile_mut();
+            profile.listeners[0].device = Some("bluez_output.AA.1".into());
+            profile.listeners[1].device = Some("bluez_output.BB.1".into());
+            profile.excluded_apps.push("mpv".into());
+        }
+        let mut engine = Engine::new(Box::new(backend), config, None, None);
+        engine.tick();
+        let mpv = mock.add_stream("mpv", "bluez_output.AA.1");
+        let browser = mock.add_stream("Firefox", "bluez_output.AA.1");
+        engine.start().unwrap();
+        engine.tick();
+        assert_eq!(
+            mock.stream(mpv).unwrap().sink_name.as_deref(),
+            Some("bluez_output.AA.1"),
+            "excluded apps keep their original output"
+        );
+        assert_eq!(
+            mock.stream(browser).unwrap().sink_name.as_deref(),
+            Some("duet_mix"),
+            "other apps are adopted as usual"
+        );
+        engine.stop().unwrap();
     }
 
     #[test]

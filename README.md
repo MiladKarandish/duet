@@ -32,6 +32,10 @@ a calm GTK4 / libadwaita interface.
   BlueZ (AVDTP `Delay`), recommends the exact player offset for the slowest
   path, copies the ready-made mpv command, and can launch a movie in mpv with
   `--audio-delay` already applied.
+- **Per-app routing** — **Playing Apps…** in the menu lists apps currently
+  producing audio and lets you keep chosen ones out of Duet (they play directly
+  to your usual output) or send them back through both headphones. Rules are
+  saved in the profile and apply to new streams automatically.
 - **Auto-reconnect** — if a headset drops and comes back, its path is restored
   with the saved volume and delay. If the Duet output vanishes (PipeWire
   restart), the session rebuilds itself.
@@ -188,6 +192,11 @@ two halves separately:
 | `Ctrl+L` | Open the Lip Sync dialog |
 | `Ctrl+R` | Re-sync the headphone audio paths |
 
+Per-app routing lives in **Duet menu → Playing Apps…**: switch an app off to
+keep it out of the Duet mix (it plays directly to the output Duet took over);
+switch it on to send it through both headphones. The exclusions are stored in
+`excluded_apps` in the active profile.
+
 ## CLI
 
 ```text
@@ -300,9 +309,9 @@ data/                 desktop entry, icon, AppStream metainfo
 - Bluetooth audio adds ~100–300 ms of latency; relative sync is solved here,
   absolute A/V lip-sync still needs the player-side offset described above.
 - A “flash & click” acoustic calibration to refine device-reported latency,
-  per-listener parametric EQ, per-app routing, global hotkeys/tray and a
-  cross-PC bridge are planned (see [PLAN.md](PLAN.md)); voice effects are out of
-  scope for now.
+  per-listener parametric EQ, tray/global desktop hotkeys and a cross-PC
+  bridge are planned (see [PLAN.md](PLAN.md)); voice effects are out of scope
+  for now.
 - The lip-sync recommendation is only as good as the latency the headset
   reports; wired outputs need no correction and Bluetooth headsets without a
   report fall back to 150 ms.

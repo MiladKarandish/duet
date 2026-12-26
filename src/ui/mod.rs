@@ -807,6 +807,75 @@ fn show_lip_sync_dialog(app: &Rc<App>) {
     dialog.present(Some(&app.window));
 }
 
+/// Per-app routing: list apps currently playing audio and let the user pick
+/// which ones go through the Duet mix (both headphones) and which bypass it.
+fn show_apps_dialog(app: &Rc<App>) {
+    let Some(snapshot) = app.snapshot() else {
+        return;
+    };
+
+    let dialog = adw::AlertDialog::builder().heading("Playing Apps").build();
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
+
+    let intro = gtk::Label::new(Some(
+        "Apps switched on play through Duet Movie Night on both headphones. Apps switched off bypass Duet and play directly to your usual output. The choice is saved in this profile.",
+    ));
+    intro.set_xalign(0.0);
+    intro.set_wrap(true);
+    intro.add_css_class("duet-small");
+    content.append(&intro);
+
+    if !snapshot.session.running {
+        let hint = gtk::Label::new(Some(
+            "Start Movie Night first. Apps that are playing will show up here.",
+        ));
+        hint.set_xalign(0.0);
+        hint.set_wrap(true);
+        hint.add_css_class("duet-caption");
+        content.append(&hint);
+    } else if snapshot.app_streams.is_empty() {
+        let hint = gtk::Label::new(Some(
+            "No apps are playing audio right now. Start a movie or music, then reopen this window.",
+        ));
+        hint.set_xalign(0.0);
+        hint.set_wrap(true);
+        hint.add_css_class("duet-caption");
+        content.append(&hint);
+    } else {
+        for app_stream in &snapshot.app_streams {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            let name = gtk::Label::new(Some(&app_stream.app_name));
+            name.set_xalign(0.0);
+            name.set_hexpand(true);
+            name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            let toggle = gtk::Switch::new();
+            toggle.set_active(!app_stream.excluded);
+            toggle.set_valign(gtk::Align::Center);
+            toggle.set_tooltip_text(Some(
+                "On: play through both headphones. Off: bypass Duet and play directly.",
+            ));
+            let app_name = app_stream.app_name.clone();
+            let app_for_toggle = Rc::clone(app);
+            toggle.connect_state_set(move |_, state| {
+                app_for_toggle.send(EngineCommand::SetAppIncluded {
+                    app_name: app_name.clone(),
+                    included: state,
+                });
+                glib::Propagation::Proceed
+            });
+            row.append(&name);
+            row.append(&toggle);
+            content.append(&row);
+        }
+    }
+
+    dialog.set_extra_child(Some(&content));
+    dialog.add_response("close", "Close");
+    dialog.set_default_response(Some("close"));
+    dialog.set_close_response("close");
+    dialog.present(Some(&app.window));
+}
+
 fn load_css() {
     let Some(display) = gtk::gdk::Display::default() else {
         return;
@@ -1005,6 +1074,10 @@ fn build_app(
     let item_rename = menu_item("document-edit-symbolic", "Rename Profile…");
     let item_delete = menu_item("user-trash-symbolic", "Delete Profile");
     let sep1 = gtk::Separator::new(gtk::Orientation::Horizontal);
+    let item_apps = menu_item("applications-multimedia-symbolic", "Playing Apps…");
+    item_apps.set_tooltip_text(Some(
+        "Choose which apps play through Duet and which bypass it",
+    ));
     let item_resync = menu_item("view-refresh-symbolic", "Re-sync Audio");
     item_resync.set_tooltip_text(Some(
         "Restart both headphone audio paths (fixes stuck or drifting sound)",
@@ -1017,6 +1090,7 @@ fn build_app(
     menu_box.append(&item_rename);
     menu_box.append(&item_delete);
     menu_box.append(&sep1);
+    menu_box.append(&item_apps);
     menu_box.append(&item_resync);
     menu_box.append(&item_sync);
     menu_box.append(&sep2);
@@ -1201,6 +1275,15 @@ fn build_app(
                 true,
                 move |app| app.send(EngineCommand::DeleteProfile { id: id.clone() }),
             );
+        });
+    }
+    {
+        let app = Rc::clone(&app);
+        let popover = menu_popover.clone();
+        item_apps.connect_clicked(move |_| {
+            popover.popdown();
+            let app_dialog = Rc::clone(&app);
+            show_apps_dialog(&app_dialog);
         });
     }
     {

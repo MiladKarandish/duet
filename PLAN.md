@@ -356,7 +356,10 @@ Life Note 3i path compensates for the LDAC headset arriving later.
 - [x] Distribution basics: `scripts/package.sh` builds `.deb` + `.tar.gz`;
       tag-triggered GitHub release workflow attaches them
 - [ ] Per-listener parametric EQ (PipeWire filter-chain + LSP) and presets
-- [ ] Per-app routing (send chosen apps to the Duet mix; keep others out)
+- [x] Per-app routing: **Playing Apps…** dialog lists active apps with
+      switches; excluded apps are moved straight to the output Duet took over,
+      new streams of excluded apps are kept out during start/reconcile, and the
+      exclusion list is persisted in `Profile.excluded_apps`
 - [ ] Tray icon, systemd user service, desktop-global shortcuts (in-app
       shortcuts are done)
 - [ ] Cross-PC "second listener over Wi-Fi" (Snapcast integration)

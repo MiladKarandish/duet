@@ -32,6 +32,7 @@ pub enum EngineCommand {
     DeleteProfile { id: String },
     PlayTestTone,
     AdjustLipSyncTrim { delta_ms: i32 },
+    SetAppIncluded { app_name: String, included: bool },
     Resync,
     Refresh,
     Quit,
@@ -74,6 +75,9 @@ pub fn handle_command(engine: &mut Engine, command: EngineCommand) {
             }
         }
         EngineCommand::AdjustLipSyncTrim { delta_ms } => engine.adjust_lip_sync_trim(delta_ms),
+        EngineCommand::SetAppIncluded { app_name, included } => {
+            engine.set_app_included(&app_name, included);
+        }
         EngineCommand::Resync => {
             if let Err(err) = engine.resync() {
                 engine.report(format!("Could not re-sync the audio paths: {err:#}"));

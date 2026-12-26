@@ -204,6 +204,10 @@ pub struct Profile {
     /// delays it. Clamped to ±[`MAX_LIP_SYNC_TRIM_MS`].
     #[serde(default)]
     pub lip_sync_trim_ms: i32,
+    /// Applications kept out of the Duet mix while a session runs (matched by
+    /// PipeWire application name, case-insensitively).
+    #[serde(default)]
+    pub excluded_apps: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -228,6 +232,7 @@ impl Profile {
             use_as_default_sink: true,
             master_volume: 100,
             lip_sync_trim_ms: 0,
+            excluded_apps: Vec::new(),
         }
     }
 
@@ -236,6 +241,14 @@ impl Profile {
         self.lip_sync_trim_ms = self
             .lip_sync_trim_ms
             .clamp(-MAX_LIP_SYNC_TRIM_MS, MAX_LIP_SYNC_TRIM_MS);
+        let mut excluded: Vec<String> = Vec::new();
+        for app in &self.excluded_apps {
+            let name = clean_name(app, "");
+            if !name.is_empty() && !excluded.iter().any(|e| e.eq_ignore_ascii_case(&name)) {
+                excluded.push(name);
+            }
+        }
+        self.excluded_apps = excluded;
         for listener in &mut self.listeners {
             listener.clamp_values();
         }
@@ -583,6 +596,22 @@ mod tests {
             mpv_ipc_add_delay(0),
             "{\"command\":[\"add\",\"audio-delay\",0.000]}\n"
         );
+    }
+
+    #[test]
+    fn excluded_apps_are_trimmed_and_deduplicated() {
+        let mut profile = Profile {
+            excluded_apps: vec![
+                "  Spotify ".into(),
+                "".into(),
+                "spotify".into(),
+                "Google Chrome".into(),
+                "   ".into(),
+            ],
+            ..Profile::default()
+        };
+        profile.clamp_values();
+        assert_eq!(profile.excluded_apps, vec!["Spotify", "Google Chrome"]);
     }
 
     #[test]
