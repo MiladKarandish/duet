@@ -280,33 +280,115 @@ impl AppConfig {
         if self.profiles.is_empty() {
             *self = AppConfig::default();
         }
-        if !self.profiles.iter().any(|p| p.id == self.active_profile) {
-            self.active_profile = self.profiles[0].id.clone();
-        }
-        for profile in &mut self.profiles {
-            profile.clamp_values();
-            // Listener ids must be unique and usable in a PipeWire node name.
-            let mut seen = Vec::new();
-            for (i, listener) in profile.listeners.iter_mut().enumerate() {
-                if listener.id.is_empty()
-                    || !listener
-                        .id
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                    || seen.contains(&listener.id)
-                {
-                    listener.id = format!("l{}", i + 1);
+        self.version = CONFIG_VERSION;
+
+        // Profiles: non-empty names, unique and filename/node-safe ids.
+        let mut seen_profile_ids: Vec<String> = Vec::new();
+        for (index, profile) in self.profiles.iter_mut().enumerate() {
+            profile.name = clean_name(&profile.name, &format!("Profile {}", index + 1));
+            let valid_id = !profile.id.is_empty()
+                && profile
+                    .id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            if !valid_id || seen_profile_ids.contains(&profile.id) {
+                let base = if profile.id.is_empty() {
+                    format!("profile-{}", index + 1)
+                } else {
+                    let sanitized = sanitize_id(&profile.id);
+                    if sanitized.is_empty() {
+                        format!("profile-{}", index + 1)
+                    } else {
+                        sanitized
+                    }
+                };
+                let mut candidate = base.clone();
+                let mut suffix = 2;
+                while seen_profile_ids.contains(&candidate) {
+                    candidate = format!("{base}-{suffix}");
+                    suffix += 1;
                 }
-                seen.push(listener.id.clone());
-                if listener.name.trim().is_empty() {
-                    listener.name = format!("Listener {}", (b'A' + i as u8) as char);
-                }
+                profile.id = candidate;
             }
+            seen_profile_ids.push(profile.id.clone());
+
+            profile.clamp_values();
             if profile.listeners.is_empty() {
                 profile.listeners = default_listeners();
             }
+
+            // Listener ids must be unique and usable in a PipeWire node name.
+            let mut seen_listener_ids: Vec<String> = Vec::new();
+            for (i, listener) in profile.listeners.iter_mut().enumerate() {
+                let valid = !listener.id.is_empty()
+                    && listener
+                        .id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+                if !valid || seen_listener_ids.contains(&listener.id) {
+                    let mut candidate = format!("l{}", i + 1);
+                    let mut suffix = 2;
+                    while seen_listener_ids.contains(&candidate) {
+                        candidate = format!("l{}-{suffix}", i + 1);
+                        suffix += 1;
+                    }
+                    listener.id = candidate;
+                }
+                seen_listener_ids.push(listener.id.clone());
+                let fallback = format!("Listener {}", (b'A' + i as u8) as char);
+                listener.name = clean_name(&listener.name, &fallback);
+            }
+        }
+
+        if !self
+            .profiles
+            .iter()
+            .any(|profile| profile.id == self.active_profile)
+        {
+            self.active_profile = self.profiles[0].id.clone();
         }
     }
+}
+
+/// Maximum length (in characters) kept for profile and listener names.
+const MAX_NAME_CHARS: usize = 64;
+
+/// Trim a user-provided name, fall back when it is empty, and cap its length.
+pub(crate) fn clean_name(name: &str, fallback: &str) -> String {
+    let trimmed = name.trim();
+    let base = if trimmed.is_empty() {
+        fallback
+    } else {
+        trimmed
+    };
+    if base.chars().count() > MAX_NAME_CHARS {
+        base.chars()
+            .take(MAX_NAME_CHARS)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    } else {
+        base.to_string()
+    }
+}
+
+/// Keep only characters that are safe in ids / PipeWire node names.
+fn sanitize_id(id: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in id.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !out.is_empty() && !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -354,6 +436,62 @@ mod tests {
         dev.card_profile = Some("a2dp-sink".into());
         dev.rate_hz = 44_100;
         assert_eq!(dev.warnings().len(), 1);
+    }
+
+    #[test]
+    fn normalize_never_leaves_colliding_listener_ids() {
+        let mut config = AppConfig::default();
+        {
+            let p = config.active_profile_mut();
+            p.listeners[0].id = "l2".into();
+            p.listeners[1].id = "bad id!".into();
+            p.listeners.push(Listener::new("l2", "Third"));
+        }
+        config.normalize();
+        let ids: Vec<&str> = config
+            .active_profile()
+            .listeners
+            .iter()
+            .map(|l| l.id.as_str())
+            .collect();
+        assert_eq!(ids.len(), 3);
+        let unique: std::collections::HashSet<&&str> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len(), "ids must be unique: {ids:?}");
+        for id in &ids {
+            assert!(!id.is_empty());
+            assert!(id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+        }
+    }
+
+    #[test]
+    fn normalize_repairs_profile_ids_names_and_lengths() {
+        let mut config = AppConfig::default();
+        let mut first = Profile::new("my profile!", "  ");
+        first.listeners[0].name = "   ".into();
+        first.listeners[1].name = "x".repeat(200);
+        let second = Profile::new("my profile!", "Second");
+        config.profiles = vec![first, second];
+        config.active_profile = "my profile!".into();
+        config.normalize();
+
+        assert_eq!(config.profiles[0].name, "Profile 1");
+        assert_eq!(config.profiles[1].id, "my-profile-2");
+        assert_eq!(config.profiles[0].listeners[0].name, "Listener A");
+        assert_eq!(
+            config.profiles[0].listeners[1].name.chars().count(),
+            MAX_NAME_CHARS
+        );
+        assert_ne!(config.profiles[0].id, config.profiles[1].id);
+        assert_eq!(config.active_profile, config.profiles[0].id);
+        for profile in &config.profiles {
+            assert!(!profile.id.is_empty());
+            assert!(profile
+                .id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        }
     }
 
     #[test]

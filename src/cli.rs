@@ -108,11 +108,15 @@ pub fn cmd_status() -> Result<()> {
         println!("  Default out   {label}");
     }
     if let Some(record) = &record {
-        if let Some(prev) = &record.previous_default {
-            println!(
-                "  Restore to    {} (when the session ends)",
-                device_label(&devices, prev)
-            );
+        if running {
+            if let Some(prev) = &record.previous_default {
+                println!(
+                    "  Restore to    {} (when the session ends)",
+                    device_label(&devices, prev)
+                );
+            }
+        } else {
+            println!("  Stale state   run `duet stop` to clean it up");
         }
     }
 
@@ -226,24 +230,15 @@ pub fn cmd_status() -> Result<()> {
 // duet stop
 // ---------------------------------------------------------------------------
 
-/// Does this pid belong to a `duet` binary?
-fn process_is_duet(pid: u32) -> bool {
-    let Ok(bytes) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
-        return false;
-    };
-    let Some(first) = bytes.split(|byte| *byte == 0).next() else {
-        return false;
-    };
-    let first = String::from_utf8_lossy(first);
-    std::path::Path::new(first.as_ref())
-        .file_name()
-        .map(|name| name == std::ffi::OsStr::new("duet"))
-        .unwrap_or(false)
-}
-
-/// Ask the process that owns a live session to end it gracefully.
+/// Ask the process that owns a live session to end it gracefully; escalate to
+/// SIGKILL if it does not respond, so it cannot resurrect the session while we
+/// clean up after it.
 fn stop_owning_process(pid: u32) -> bool {
-    if pid == 0 || pid == std::process::id() || !runtime::pid_alive(pid) || !process_is_duet(pid) {
+    if pid == 0
+        || pid == std::process::id()
+        || !runtime::pid_alive(pid)
+        || !runtime::pid_is_duet(pid)
+    {
         return false;
     }
     // GUI and headless Duet both handle SIGTERM by stopping the session and
@@ -254,6 +249,15 @@ fn stop_owning_process(pid: u32) -> bool {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline && runtime::pid_alive(pid) {
         thread::sleep(Duration::from_millis(100));
+    }
+    if runtime::pid_alive(pid) {
+        unsafe {
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+        let kill_deadline = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < kill_deadline && runtime::pid_alive(pid) {
+            thread::sleep(Duration::from_millis(50));
+        }
     }
     !runtime::pid_alive(pid)
 }

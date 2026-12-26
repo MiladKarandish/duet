@@ -53,24 +53,78 @@ impl Drop for PipeWireBackend {
     }
 }
 
+/// Upper bound for the short PipeWire helper commands (`pactl`, `pw-cli`,
+/// `pw-dump`). Without this a wedged audio server would freeze the engine.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
+
 /// Run a command and return its stdout. `LC_ALL=C` keeps the parsed text in
-/// English regardless of the user's locale.
+/// English regardless of the user's locale. The command is killed if it does
+/// not finish within [`COMMAND_TIMEOUT`].
 fn run(cmd: &mut Command, what: &str) -> Result<String> {
-    let output = cmd
-        .env("LC_ALL", "C")
+    run_with_timeout(cmd, what, COMMAND_TIMEOUT)
+}
+
+fn run_with_timeout(cmd: &mut Command, what: &str, timeout: Duration) -> Result<String> {
+    use std::io::Read;
+
+    cmd.env("LC_ALL", "C")
         .env("LANG", "C")
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
         .with_context(|| format!("could not run `{what}`"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+
+    // Drain both pipes on reader threads so a large output (e.g. `pw-dump`)
+    // can never fill a pipe buffer and deadlock the child.
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .context("captured stdout pipe is missing")?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .context("captured stderr pipe is missing")?;
+    let stdout_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child
+            .try_wait()
+            .with_context(|| format!("could not wait for `{what}`"))?
+        {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                bail!("`{what}` did not finish within {} s", timeout.as_secs());
+            }
+            None => thread::sleep(Duration::from_millis(15)),
+        }
+    };
+
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
         bail!(
-            "`{what}` failed ({}): {}",
-            output.status,
+            "`{what}` failed ({status}): {}",
             stderr.trim().lines().next().unwrap_or("no error output")
         );
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 fn pactl(args: &[&str], what: &str) -> Result<String> {
@@ -455,6 +509,32 @@ mod tests {
         ])));
         assert!(!is_stale_loopback_cmdline(&args(&["pw-loopback"])));
         assert!(!is_stale_loopback_cmdline(&args(&[])));
+    }
+
+    #[test]
+    fn commands_time_out_and_large_outputs_do_not_deadlock() {
+        let started = Instant::now();
+        let mut slow = Command::new("sleep");
+        slow.arg("3");
+        let err = run_with_timeout(&mut slow, "sleep", Duration::from_millis(120)).unwrap_err();
+        assert!(err.to_string().contains("did not finish"), "{err:#}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the hung command should be killed promptly"
+        );
+
+        // More than a pipe buffer's worth of output must be drained properly.
+        let mut big = Command::new("seq");
+        big.args(["1", "20000"]);
+        let output = run_with_timeout(&mut big, "seq", Duration::from_secs(5)).unwrap();
+        assert!(output.len() > 64 * 1024);
+        assert!(output.trim_end().ends_with("20000"));
+
+        let mut failing = Command::new("sh");
+        failing.args(["-c", "echo boom >&2; exit 3"]);
+        let err = run_with_timeout(&mut failing, "failing", Duration::from_secs(5)).unwrap_err();
+        assert!(err.to_string().contains("failed"), "{err:#}");
+        assert!(err.to_string().contains("boom"), "{err:#}");
     }
 
     #[test]

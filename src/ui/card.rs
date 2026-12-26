@@ -1,6 +1,7 @@
 //! The per-listener card: device picker, volume, sync delay and live status.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -27,10 +28,28 @@ fn build_choices(devices: &[DeviceInfo], current: Option<&str>) -> Vec<Choice> {
         value: None,
         label: "No headphone".to_string(),
     }];
+    // Distinguish identical device names (e.g. two identical USB DACs).
+    let mut totals: HashMap<&str, usize> = HashMap::new();
     for device in devices {
+        *totals.entry(device.description.as_str()).or_default() += 1;
+    }
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for device in devices {
+        let count = seen.entry(device.description.as_str()).or_default();
+        *count += 1;
+        let label = if totals
+            .get(device.description.as_str())
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            format!("{} ({})", device.description, count)
+        } else {
+            device.description.clone()
+        };
         choices.push(Choice {
             value: Some(device.sink_name.clone()),
-            label: device.description.clone(),
+            label,
         });
     }
     if let Some(current) = current {
@@ -86,6 +105,10 @@ pub struct ListenerCard {
 }
 
 impl ListenerCard {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     pub fn new(
         listener: &Listener,
         index: usize,
@@ -115,6 +138,7 @@ impl ListenerCard {
         name_entry.add_css_class("duet-name-entry");
         name_entry.set_width_chars(10);
         name_entry.set_max_width_chars(18);
+        name_entry.set_max_length(64);
         name_entry.set_hexpand(true);
         name_entry.set_tooltip_text(Some("Listener name — press Enter to rename"));
 
@@ -641,5 +665,57 @@ impl ListenerCard {
         if self.delay_value.text() != delay_text {
             self.delay_value.set_text(&delay_text);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(sink_name: &str, description: &str) -> DeviceInfo {
+        DeviceInfo {
+            sink_name: sink_name.to_string(),
+            description: description.to_string(),
+            state: "SUSPENDED".to_string(),
+            kind: DeviceKind::Wired,
+            codec: None,
+            profile: None,
+            card_profile: None,
+            rate_hz: 48_000,
+            address: None,
+            card_name: None,
+            is_default: false,
+        }
+    }
+
+    #[test]
+    fn duplicate_device_names_are_disambiguated() {
+        let devices = vec![
+            device("alsa_output.usb-a", "USB DAC"),
+            device("alsa_output.usb-b", "USB DAC"),
+            device("alsa_output.builtin", "Built-in Audio"),
+        ];
+        let choices = build_choices(&devices, Some("alsa_output.usb-b"));
+        assert_eq!(choices[0].value, None);
+        assert_eq!(choices[1].label, "USB DAC (1)");
+        assert_eq!(choices[2].label, "USB DAC (2)");
+        assert_eq!(choices[3].label, "Built-in Audio");
+        assert_eq!(
+            choices[2].value.as_deref(),
+            Some("alsa_output.usb-b"),
+            "values stay tied to the real sink names"
+        );
+    }
+
+    #[test]
+    fn offline_current_device_is_appended() {
+        let devices = vec![device("alsa_output.builtin", "Built-in Audio")];
+        let choices = build_choices(&devices, Some("bluez_output.GONE.1"));
+        let last = choices.last().unwrap();
+        assert_eq!(last.value.as_deref(), Some("bluez_output.GONE.1"));
+        assert!(last.label.contains("Not connected"));
+        // A plain "No headphone" selection adds no offline entry.
+        let choices = build_choices(&devices, None);
+        assert_eq!(choices.len(), 2);
     }
 }

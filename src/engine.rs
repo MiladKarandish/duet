@@ -235,6 +235,15 @@ impl Engine {
             });
         }
 
+        if let Some(session) = &self.session {
+            if session.take_default && self.default_sink.as_deref() != Some(MIX_SINK_NAME) {
+                warnings.push(
+                    "Duet is no longer the default output — new apps will not play through the session."
+                        .to_string(),
+                );
+            }
+        }
+
         Snapshot {
             config: self.config.clone(),
             profile,
@@ -392,7 +401,9 @@ impl Engine {
         if let Some(path) = self.runtime_path.clone() {
             if let Some(record) = runtime::load_record_from(&path) {
                 let owned_by_us = record.owner_pid == std::process::id();
-                let owner_alive = record.owner_pid != 0 && runtime::pid_alive(record.owner_pid);
+                let owner_alive = record.owner_pid != 0
+                    && runtime::pid_alive(record.owner_pid)
+                    && runtime::pid_is_duet(record.owner_pid);
                 if !owned_by_us && owner_alive {
                     return Err(anyhow!(
                         "a Duet session is already running (pid {}); stop it first",
@@ -400,6 +411,7 @@ impl Engine {
                     ));
                 }
                 let _ = stop_external(&mut *self.backend, Some(record));
+                runtime::clear_record_at(&path);
             } else {
                 // No record, but maybe orphaned objects from an older run.
                 let _ = self.backend.cleanup_stale();
@@ -417,6 +429,22 @@ impl Engine {
             .clone()
             .filter(|d| d != MIX_SINK_NAME && !d.is_empty());
         let profile = self.config.active_profile().clone();
+
+        // Refuse to start a session that nobody could hear: taking over the
+        // default output with no connected headphone would just swallow all
+        // system audio into a mix sink with nowhere to go.
+        let any_ready = profile.listeners.iter().any(|listener| {
+            listener
+                .device
+                .as_deref()
+                .map(|device| self.devices.iter().any(|d| d.sink_name == device))
+                .unwrap_or(false)
+        });
+        if !any_ready {
+            return Err(anyhow!(
+                "no headphones are connected — connect a headphone or pick one in the listener card, then press Start Movie Night"
+            ));
+        }
 
         self.backend
             .create_mix_sink(MIX_SINK_NAME, MIX_SINK_DESCRIPTION)?;
@@ -558,10 +586,18 @@ impl Engine {
 
         let devices = self.backend.list_devices().unwrap_or_default();
         let current_default = self.backend.default_sink().unwrap_or(None);
-        let target = session
-            .previous_default
+        // If the user picked another default output while the session was
+        // running, respect it: that is where streams should land too. Only
+        // when Duet is still the default do we restore the saved output.
+        let target = current_default
             .clone()
-            .filter(|p| p != MIX_SINK_NAME && devices.iter().any(|d| &d.sink_name == p))
+            .filter(|d| d != MIX_SINK_NAME && devices.iter().any(|dev| &dev.sink_name == d))
+            .or_else(|| {
+                session
+                    .previous_default
+                    .clone()
+                    .filter(|p| p != MIX_SINK_NAME && devices.iter().any(|d| &d.sink_name == p))
+            })
             .or_else(|| fallback_default(&devices));
 
         if let Ok(streams) = self.backend.list_streams() {
@@ -756,13 +792,13 @@ impl Engine {
     }
 
     pub fn rename_listener(&mut self, id: &str, name: &str) {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
+        let cleaned = crate::model::clean_name(name, "");
+        if cleaned.is_empty() {
             return;
         }
         if let Some(listener) = self.listener_mut(id) {
-            if listener.name != trimmed {
-                listener.name = trimmed.to_string();
+            if listener.name != cleaned {
+                listener.name = cleaned;
                 self.after_change();
             }
         }
@@ -798,12 +834,8 @@ impl Engine {
 
     /// Create a new profile from the current settings and make it active.
     pub fn add_profile(&mut self, name: &str) -> String {
-        let name = if name.trim().is_empty() {
-            "New Profile"
-        } else {
-            name.trim()
-        };
-        let base = slugify(name);
+        let name = crate::model::clean_name(name, "New Profile");
+        let base = slugify(&name);
         let mut id = base.clone();
         let mut n = 2;
         while self.config.profiles.iter().any(|p| p.id == id) {
@@ -811,7 +843,7 @@ impl Engine {
             n += 1;
         }
         let current = self.config.active_profile().clone();
-        let mut profile = Profile::new(&id, name);
+        let mut profile = Profile::new(&id, &name);
         profile.listeners = current.listeners;
         profile.master_volume = current.master_volume;
         profile.use_as_default_sink = current.use_as_default_sink;
@@ -825,13 +857,13 @@ impl Engine {
     }
 
     pub fn rename_profile(&mut self, id: &str, name: &str) {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
+        let cleaned = crate::model::clean_name(name, "");
+        if cleaned.is_empty() {
             return;
         }
         if let Some(profile) = self.config.profiles.iter_mut().find(|p| p.id == id) {
-            if profile.name != trimmed {
-                profile.name = trimmed.to_string();
+            if profile.name != cleaned {
+                profile.name = cleaned;
                 self.after_change();
             }
         }
@@ -886,10 +918,15 @@ pub fn stop_external(
     let devices = backend.list_devices().unwrap_or_default();
     let current_default = backend.default_sink().ok().flatten();
 
-    let target = record
-        .as_ref()
-        .and_then(|r| r.previous_default.clone())
-        .filter(|p| p != MIX_SINK_NAME && devices.iter().any(|d| &d.sink_name == p))
+    let target = current_default
+        .clone()
+        .filter(|d| d != MIX_SINK_NAME && devices.iter().any(|dev| &dev.sink_name == d))
+        .or_else(|| {
+            record
+                .as_ref()
+                .and_then(|r| r.previous_default.clone())
+                .filter(|p| p != MIX_SINK_NAME && devices.iter().any(|d| &d.sink_name == p))
+        })
         .or_else(|| fallback_default(&devices));
 
     if let Ok(streams) = backend.list_streams() {
@@ -1591,21 +1628,64 @@ mod tests {
     #[test]
     fn fresh_profile_never_auto_assigns_wired_speakers() {
         // Only a built-in analog output is available: nothing should be picked
-        // automatically, and a session started anyway stays silent.
+        // automatically, and starting a session must be refused instead of
+        // taking over the default output silently.
         let backend = MockBackend::new(vec![two_bt_devices().remove(2)]);
         let mock = backend.handle();
         let mut engine = Engine::new(Box::new(backend), AppConfig::default(), None, None);
         engine.tick();
-        engine.start().unwrap();
-        engine.tick();
+        let err = engine.start().unwrap_err();
+        assert!(err.to_string().contains("no headphones are connected"));
         let snap = engine.snapshot();
+        assert!(!snap.session.running);
         assert!(snap.profile.listeners.iter().all(|l| l.device.is_none()));
         assert_eq!(mock.loopbacks().len(), 0);
+        assert!(!mock.mix_present(), "no mix sink may be created");
+        assert!(
+            mock.default_sink().is_none(),
+            "default output must be untouched"
+        );
+    }
+
+    #[test]
+    fn start_refuses_when_assigned_headphones_are_disconnected() {
+        let mut f = fixture();
+        f.engine.tick();
+        f.mock.remove_device("bluez_output.AA.1");
+        f.mock.remove_device("bluez_output.BB.1");
+        let err = f.engine.start().unwrap_err();
+        assert!(err.to_string().contains("no headphones are connected"));
+        assert!(!f.mock.mix_present());
+        assert!(f.mock.loopbacks().is_empty());
+        assert_eq!(f.mock.default_sink().as_deref(), Some("bluez_output.AA.1"));
+        assert!(!f.engine.snapshot().session.running);
+    }
+
+    #[test]
+    fn warns_when_default_output_is_changed_externally() {
+        let mut f = fixture();
+        f.engine.start().unwrap();
+        f.engine.tick();
+        assert!(f
+            .engine
+            .snapshot()
+            .warnings
+            .iter()
+            .all(|w| !w.contains("no longer the default")));
+
+        // The user picks another output in the desktop sound settings.
+        f.mock.set_default_sink_external("bluez_output.AA.1");
+        f.engine.tick();
+        let snap = f.engine.snapshot();
         assert!(snap
             .warnings
             .iter()
-            .any(|w| w.contains("has no headphone assigned")));
-        engine.stop().unwrap();
+            .any(|w| w.contains("no longer the default")));
+        assert_eq!(
+            f.mock.default_sink().as_deref(),
+            Some("bluez_output.AA.1"),
+            "the engine must not fight an explicit default-output change"
+        );
     }
 
     #[test]
@@ -1664,6 +1744,55 @@ mod tests {
         assert_eq!(f.mock.mix_volume(), Some(30));
         f.engine.tick();
         assert_eq!(f.engine.snapshot().profile.master_volume, 30);
+    }
+
+    #[test]
+    fn stop_lands_streams_on_the_output_the_user_picked_meanwhile() {
+        let mut f = fixture();
+        f.engine.start().unwrap();
+        f.engine.tick();
+        f.mock.set_default_sink_external("bluez_output.BB.1");
+        let playing = f.mock.add_stream("mpv", "duet_mix");
+        f.engine.stop().unwrap();
+        assert_eq!(
+            f.mock.default_sink().as_deref(),
+            Some("bluez_output.BB.1"),
+            "the user's choice of default output must be respected"
+        );
+        assert_eq!(
+            f.mock.stream(playing).unwrap().sink_name.as_deref(),
+            Some("bluez_output.BB.1")
+        );
+        assert!(!f.mock.mix_present());
+    }
+
+    #[test]
+    fn listener_and_profile_names_are_trimmed_and_capped() {
+        let mut f = fixture();
+        f.engine.rename_listener("a", "  Alice  ");
+        assert_eq!(f.engine.snapshot().profile.listeners[0].name, "Alice");
+        f.engine.rename_listener("a", &"y".repeat(200));
+        assert_eq!(
+            f.engine.snapshot().profile.listeners[0]
+                .name
+                .chars()
+                .count(),
+            64
+        );
+        f.engine.rename_listener("a", "   ");
+        assert_eq!(
+            f.engine.snapshot().profile.listeners[0]
+                .name
+                .chars()
+                .count(),
+            64
+        );
+
+        let id = f.engine.add_profile(&"P".repeat(200));
+        assert_eq!(f.engine.snapshot().profile.name.chars().count(), 64);
+        assert!(id.len() <= 64);
+        f.engine.rename_profile(&id, "  ");
+        assert_eq!(f.engine.snapshot().profile.name.chars().count(), 64);
     }
 
     #[test]

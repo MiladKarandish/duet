@@ -97,6 +97,11 @@ impl MockHandle {
         self.with(|s| s.default_sink.clone())
     }
 
+    /// Simulate the user picking another output as default in the desktop.
+    pub fn set_default_sink_external(&self, sink: &str) {
+        self.with_mut(|s| s.default_sink = Some(sink.to_string()));
+    }
+
     pub fn played_files(&self) -> Vec<PathBuf> {
         self.with(|s| s.played_files.clone())
     }

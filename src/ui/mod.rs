@@ -206,9 +206,14 @@ impl App {
         // Notices and warnings.
         rebuild_notices(w, &snapshot);
 
-        // Listener cards.
-        for (index, card) in w.cards.iter().enumerate() {
-            if let Some(view) = snapshot.session.listeners.get(index) {
+        // Listener cards (matched by stable listener id, not row position).
+        for card in &w.cards {
+            if let Some(view) = snapshot
+                .session
+                .listeners
+                .iter()
+                .find(|view| view.id == card.id())
+            {
                 card.update(view, &snapshot.devices);
             }
         }
@@ -403,6 +408,7 @@ fn prompt_text(
 ) {
     let entry = gtk::Entry::new();
     entry.set_text(initial);
+    entry.set_max_length(64);
     entry.set_activates_default(true);
     entry.set_margin_top(12);
     let dialog = adw::AlertDialog::builder()
@@ -1023,16 +1029,19 @@ pub fn run(auto_start: bool, demo: bool) -> Result<()> {
     let (snapshot_tx, snapshot_rx) = async_channel::unbounded::<Snapshot>();
     let worker_handle = worker::spawn_worker(engine, cmd_rx, snapshot_tx);
 
-    if auto_start {
-        let _ = cmd_tx.send(EngineCommand::Start);
-    }
-
     let application = adw::Application::builder().application_id(APP_ID).build();
     {
         let cmd_tx = cmd_tx.clone();
         let snapshot_rx = snapshot_rx.clone();
+        // Auto-start only for the first activation of the primary instance.
+        // A second `duet start` that merely raises an existing window must not
+        // start (and immediately tear down) a session in its own process.
+        let auto_start_once = Cell::new(auto_start);
         application.connect_activate(move |app| {
             present_window(app, cmd_tx.clone(), snapshot_rx.clone());
+            if auto_start_once.replace(false) {
+                let _ = cmd_tx.send(EngineCommand::Start);
+            }
         });
     }
 

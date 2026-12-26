@@ -257,6 +257,12 @@ Dependencies kept lean and deliberate: `serde`, `serde_json`, `clap`,
       follows external master-volume changes (media keys) without fighting them
 - [x] Auto-assign connected Bluetooth outputs on a fresh profile at first start
       (wired outputs are never auto-picked, to avoid starting on speakers)
+- [x] Refuse to start when no assigned headphone is connected (the default
+      output is left untouched instead of swallowing audio into an empty mix)
+- [x] Inspect/fix pass: command timeouts, unique ids in normalized configs,
+      owner-pid verification against pid reuse, single-instance auto-start,
+      duplicate device-name disambiguation, name length caps, graceful SIGKILL
+      escalation in `duet stop`, respect an externally chosen default output
 - [x] Test tone generator + `pw-play`
 - [x] `doctor`, `devices`, `status`, `tone`, `start --headless`, `stop`
 - [x] Real-PipeWire smoke script (`scripts/smoke-test.sh`) — passing

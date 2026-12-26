@@ -101,6 +101,22 @@ pub fn clear_record_at(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
+/// True when `pid` belongs to a running `duet` binary (guards against pid
+/// reuse when checking a session record's owner).
+pub fn pid_is_duet(pid: u32) -> bool {
+    let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let Some(first) = bytes.split(|byte| *byte == 0).next() else {
+        return false;
+    };
+    let first = String::from_utf8_lossy(first);
+    std::path::Path::new(first.as_ref())
+        .file_name()
+        .map(|name| name == std::ffi::OsStr::new("duet"))
+        .unwrap_or(false)
+}
+
 /// True when `pid` refers to a live (non-zombie) process.
 pub fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
@@ -155,6 +171,27 @@ mod tests {
         clear_record_at(&path);
         assert!(load_record_from(&path).is_none());
         fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn recognises_duet_processes_by_cmdline() {
+        assert!(!pid_is_duet(0));
+        assert!(!pid_is_duet(u32::MAX));
+        // A live process whose argv[0] basename is `duet`.
+        let mut child = std::process::Command::new("bash")
+            .args(["-c", "exec -a duet sleep 5"])
+            .spawn()
+            .unwrap();
+        // Wait for bash to exec into the renamed process.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !pid_is_duet(child.id()) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(pid_is_duet(child.id()));
+        let _ = child.kill();
+        let _ = child.wait();
+        // The test binary itself is named `duet-<hash>`, which must not match.
+        assert!(!pid_is_duet(std::process::id()));
     }
 
     #[test]

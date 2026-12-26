@@ -92,7 +92,9 @@ Install the binary, desktop entry and icon for the current user
    each listener's headphone, name, volume, mute and delay at any time.
 2. Press **Start Movie Night**. Duet creates the “Duet Movie Night” output,
    makes it the default sink, moves audio that is already playing to it, and
-   starts one loopback per listener.
+   starts one loopback per listener. If no assigned headphone is connected,
+   Duet says so and leaves your current output untouched instead of silently
+   swallowing the audio.
 3. Hit **Test tone** and tune each listener's **Sync delay** until the ticks
    land together. Bluetooth usually lags a little; wiring one listener makes
    syncing easy (delay the wired side).

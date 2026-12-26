@@ -286,6 +286,12 @@ pub fn parse_devices(sinks_text: &str, cards_text: &str) -> Vec<DeviceInfo> {
             is_default: false,
         });
     }
+    // Present headphones first in pickers and listings; wired outputs follow.
+    out.sort_by_key(|device| match device.kind {
+        DeviceKind::Bluetooth => 0,
+        DeviceKind::Wired => 1,
+        DeviceKind::Other => 2,
+    });
     out
 }
 
@@ -468,18 +474,35 @@ Sink Input #240
         let cards = parse_cards(CARDS);
         let devices = parse_devices(SINKS, CARDS);
         assert_eq!(devices.len(), 3, "virtual duet sink must be filtered out");
-        assert_eq!(devices[0].kind, DeviceKind::Wired);
-        assert_eq!(devices[0].rate_hz, 48_000);
+        // Bluetooth outputs are listed before wired outputs.
+        assert_eq!(devices[0].kind, DeviceKind::Bluetooth);
         assert_eq!(devices[1].kind, DeviceKind::Bluetooth);
-        assert_eq!(devices[1].codec.as_deref(), Some("ldac"));
-        assert_eq!(devices[1].card_profile.as_deref(), Some("a2dp-sink"));
-        assert!(!devices[1].is_headset_mode());
-        assert_eq!(devices[2].rate_hz, 44_100);
-        assert_eq!(
-            devices[2].card_profile.as_deref(),
-            Some("headset-head-unit")
-        );
-        assert!(devices[2].is_headset_mode());
+        assert_eq!(devices[2].kind, DeviceKind::Wired);
+
+        let space_one = devices
+            .iter()
+            .find(|d| d.sink_name == "bluez_output.AA_BB_CC_DD_EE_01.1")
+            .unwrap();
+        assert_eq!(space_one.codec.as_deref(), Some("ldac"));
+        assert_eq!(space_one.card_profile.as_deref(), Some("a2dp-sink"));
+        assert!(!space_one.is_headset_mode());
+        assert_eq!(space_one.rate_hz, 48_000);
+
+        let note = devices
+            .iter()
+            .find(|d| d.sink_name == "bluez_output.11_22_33_44_55_66.1")
+            .unwrap();
+        assert_eq!(note.rate_hz, 44_100);
+        assert_eq!(note.card_profile.as_deref(), Some("headset-head-unit"));
+        assert!(note.is_headset_mode());
+
+        let hdmi = devices
+            .iter()
+            .find(|d| d.sink_name == "alsa_output.pci-0000_01_00.1.hdmi-stereo-extra5")
+            .unwrap();
+        assert_eq!(hdmi.kind, DeviceKind::Wired);
+        assert_eq!(hdmi.rate_hz, 48_000);
+
         assert_eq!(cards.len(), 2);
         assert!(cards[0].active_profile.as_deref() == Some("a2dp-sink"));
         let _ = sinks.len();
