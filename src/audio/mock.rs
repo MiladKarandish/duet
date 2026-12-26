@@ -35,6 +35,8 @@ pub struct MockState {
     /// Loopbacks whose capture side was deliberately linked to the wrong
     /// source (simulates the broken-monitor-link failure mode).
     pub capture_unlinked: std::collections::HashSet<String>,
+    /// Reported Bluetooth link latencies keyed by upper-case MAC address.
+    pub transport_delays: HashMap<String, u32>,
     pub played_files: Vec<PathBuf>,
     next_stream_index: u32,
 }
@@ -103,6 +105,14 @@ impl MockHandle {
     /// Simulate the user picking another output as default in the desktop.
     pub fn set_default_sink_external(&self, sink: &str) {
         self.with_mut(|s| s.default_sink = Some(sink.to_string()));
+    }
+
+    /// Set the reported Bluetooth link latency for a device (by MAC/address).
+    pub fn set_transport_delay(&self, address: &str, delay_ms: u32) {
+        self.with_mut(|s| {
+            s.transport_delays
+                .insert(address.to_ascii_uppercase(), delay_ms);
+        });
     }
 
     /// Simulate the loopback capture side being linked to the wrong source.
@@ -204,6 +214,11 @@ impl AudioBackend for MockBackend {
         let default = state.default_sink.clone();
         let mut devices = state.devices.clone();
         for device in &mut devices {
+            if let Some(address) = device.address.as_deref() {
+                if let Some(delay) = state.transport_delays.get(&address.to_ascii_uppercase()) {
+                    device.transport_delay_ms = Some(*delay);
+                }
+            }
             device.is_default = default.as_deref() == Some(device.sink_name.as_str());
         }
         Ok(devices)

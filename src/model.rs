@@ -37,6 +37,9 @@ pub struct DeviceInfo {
     pub card_name: Option<String>,
     /// True when this sink is the current default output.
     pub is_default: bool,
+    /// Latency in milliseconds reported by the Bluetooth transport (BlueZ
+    /// AVDTP `Delay`). `None` for wired outputs or when BlueZ has no value.
+    pub transport_delay_ms: Option<u32>,
 }
 
 impl DeviceInfo {
@@ -391,9 +394,119 @@ fn sanitize_id(id: &str) -> String {
     out
 }
 
+/// Typical Bluetooth headphone latency, used only when BlueZ has no reported
+/// transport delay for a connected Bluetooth output.
+pub const ASSUMED_BLUETOOTH_DELAY_MS: u32 = 150;
+
+/// Link latency to use for lip-sync math: reported value when known, 150 ms
+/// for Bluetooth devices without a report, 0 ms for wired outputs.
+pub fn listener_link_delay_ms(device: &DeviceInfo) -> u32 {
+    device
+        .transport_delay_ms
+        .unwrap_or(if device.is_bluetooth() {
+            ASSUMED_BLUETOOTH_DELAY_MS
+        } else {
+            0
+        })
+}
+
+/// Recommended player-side audio advance in milliseconds: the slowest
+/// listener path once both the per-listener Duet sync delay and the link
+/// latency (reported or assumed) are included. Returns `None` when none of
+/// the profile's listeners currently has a matching device in `devices`.
+pub fn recommended_audio_delay_ms(profile: &Profile, devices: &[DeviceInfo]) -> Option<u32> {
+    let mut slowest: Option<u32> = None;
+    for listener in &profile.listeners {
+        let Some(name) = listener.device.as_deref() else {
+            continue;
+        };
+        let Some(device) = devices.iter().find(|device| device.sink_name == name) else {
+            continue;
+        };
+        let total = listener
+            .delay_ms
+            .saturating_add(listener_link_delay_ms(device));
+        slowest = Some(slowest.map_or(total, |current| current.max(total)));
+    }
+    slowest
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_device(
+        sink_name: &str,
+        kind: DeviceKind,
+        transport_delay_ms: Option<u32>,
+    ) -> DeviceInfo {
+        DeviceInfo {
+            sink_name: sink_name.into(),
+            description: sink_name.into(),
+            state: "SUSPENDED".into(),
+            kind,
+            codec: None,
+            profile: None,
+            card_profile: None,
+            rate_hz: 48_000,
+            address: None,
+            card_name: None,
+            is_default: false,
+            transport_delay_ms,
+        }
+    }
+
+    #[test]
+    fn recommended_delay_uses_slowest_path() {
+        let mut profile = Profile::default();
+        profile.listeners[0].device = Some("bluez_output.AA.1".into());
+        profile.listeners[0].delay_ms = 0;
+        profile.listeners[1].device = Some("bluez_output.BB.1".into());
+        profile.listeners[1].delay_ms = 40;
+        let devices = vec![
+            test_device("bluez_output.AA.1", DeviceKind::Bluetooth, Some(150)),
+            test_device("bluez_output.BB.1", DeviceKind::Bluetooth, Some(150)),
+        ];
+        assert_eq!(recommended_audio_delay_ms(&profile, &devices), Some(190));
+
+        // A slower wired path with an added Duet delay wins.
+        profile.listeners[0].device = Some("alsa_output.analog".into());
+        profile.listeners[0].delay_ms = 250;
+        let mut devices = devices;
+        devices.push(test_device("alsa_output.analog", DeviceKind::Wired, None));
+        assert_eq!(recommended_audio_delay_ms(&profile, &devices), Some(250));
+    }
+
+    #[test]
+    fn recommended_delay_is_none_without_connected_devices() {
+        let mut profile = Profile::default();
+        profile.listeners[0].device = Some("bluez_output.GONE.1".into());
+        let devices = vec![test_device(
+            "bluez_output.AA.1",
+            DeviceKind::Bluetooth,
+            Some(150),
+        )];
+        assert_eq!(recommended_audio_delay_ms(&profile, &devices), None);
+
+        let mut wired = Profile::default();
+        wired.listeners[0].device = Some("alsa_output.analog".into());
+        let devices = vec![test_device("alsa_output.analog", DeviceKind::Wired, None)];
+        assert_eq!(recommended_audio_delay_ms(&wired, &devices), Some(0));
+
+        // Bluetooth without a BlueZ report falls back to the typical 150 ms.
+        let mut bt_unknown = Profile::default();
+        bt_unknown.listeners[0].device = Some("bluez_output.AA.1".into());
+        bt_unknown.listeners[1].device = None;
+        let devices = vec![test_device(
+            "bluez_output.AA.1",
+            DeviceKind::Bluetooth,
+            None,
+        )];
+        assert_eq!(
+            recommended_audio_delay_ms(&bt_unknown, &devices),
+            Some(ASSUMED_BLUETOOTH_DELAY_MS)
+        );
+    }
 
     #[test]
     fn codec_labels() {
@@ -424,6 +537,7 @@ mod tests {
             address: Some("AA:BB".into()),
             card_name: Some("bluez_card.AA".into()),
             is_default: false,
+            transport_delay_ms: Some(150),
         };
         assert!(!dev.is_headset_mode());
         assert!(dev.warnings().is_empty());

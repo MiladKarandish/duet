@@ -64,7 +64,7 @@ fn run(cmd: &mut Command, what: &str) -> Result<String> {
     run_with_timeout(cmd, what, COMMAND_TIMEOUT)
 }
 
-fn run_with_timeout(cmd: &mut Command, what: &str, timeout: Duration) -> Result<String> {
+pub(crate) fn run_with_timeout(cmd: &mut Command, what: &str, timeout: Duration) -> Result<String> {
     use std::io::Read;
 
     cmd.env("LC_ALL", "C")
@@ -249,6 +249,7 @@ impl AudioBackend for PipeWireBackend {
         let sinks = pactl(&["list", "sinks"], "pactl list sinks")?;
         let cards = pactl(&["list", "cards"], "pactl list cards").unwrap_or_default();
         let mut devices = parse::parse_devices(&sinks, &cards);
+        crate::bluez::apply_to_devices(&mut devices, &crate::bluez::delay_map());
         let default = self.default_sink().unwrap_or(None);
         for device in &mut devices {
             device.is_default = default.as_deref() == Some(device.sink_name.as_str());

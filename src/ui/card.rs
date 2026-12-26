@@ -88,6 +88,7 @@ pub struct ListenerCard {
     codec_pill: gtk::Label,
     rate_pill: gtk::Label,
     profile_pill: gtk::Label,
+    latency_label: gtk::Label,
     quality_label: gtk::Label,
     volume_scale: gtk::Scale,
     volume_value: gtk::Label,
@@ -195,6 +196,11 @@ impl ListenerCard {
         pills_row.append(&rate_pill);
         pills_row.append(&profile_pill);
 
+        let latency_label = gtk::Label::new(None);
+        latency_label.set_xalign(0.0);
+        latency_label.add_css_class("duet-caption");
+        latency_label.set_visible(false);
+
         let quality_label = gtk::Label::new(None);
         quality_label.set_wrap(true);
         quality_label.set_xalign(0.0);
@@ -285,6 +291,7 @@ impl ListenerCard {
         root.append(&header);
         root.append(&device_block);
         root.append(&pills_row);
+        root.append(&latency_label);
         root.append(&quality_label);
         root.append(&volume_row);
         root.append(&delay_header);
@@ -320,6 +327,7 @@ impl ListenerCard {
             codec_pill,
             rate_pill,
             profile_pill,
+            latency_label,
             quality_label,
             volume_scale: volume_scale.clone(),
             volume_value,
@@ -575,6 +583,16 @@ impl ListenerCard {
                 Self::set_pill(&self.codec_pill, d.codec_label().as_deref());
                 Self::set_pill(&self.rate_pill, rate_label(d.rate_hz).as_deref());
                 Self::set_pill(&self.profile_pill, profile_label(d).as_deref());
+                match d.transport_delay_ms.filter(|ms| *ms > 0) {
+                    Some(ms) => {
+                        let text = format!("Reported Bluetooth latency: ~{ms} ms");
+                        if self.latency_label.text() != text {
+                            self.latency_label.set_text(&text);
+                        }
+                        self.latency_label.set_visible(true);
+                    }
+                    None => self.latency_label.set_visible(false),
+                }
                 let quality = if d.is_headset_mode() {
                     Some((
                         format!(
@@ -605,6 +623,7 @@ impl ListenerCard {
                 Self::set_pill(&self.codec_pill, None);
                 Self::set_pill(&self.rate_pill, None);
                 Self::set_pill(&self.profile_pill, None);
+                self.latency_label.set_visible(false);
                 self.set_quality(None);
             }
         }
@@ -685,6 +704,7 @@ mod tests {
             address: None,
             card_name: None,
             is_default: false,
+            transport_delay_ms: None,
         }
     }
 

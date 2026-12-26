@@ -46,11 +46,17 @@ pub fn cmd_devices() -> Result<()> {
             .or(device.profile.as_deref())
             .map(|p| format!(" · {p}"))
             .unwrap_or_default();
+        let latency = device
+            .transport_delay_ms
+            .filter(|ms| *ms > 0)
+            .map(|ms| format!(" · {ms} ms link"))
+            .unwrap_or_default();
         println!(
-            "  {mark} {:<width$} {}{}{}",
+            "  {mark} {:<width$} {}{}{}{}",
             device.description,
             device.path_summary(),
             profile,
+            latency,
             if device.is_default { "  [default]" } else { "" },
             width = width
         );
@@ -215,6 +221,16 @@ pub fn cmd_status() -> Result<()> {
         }
     }
 
+    if let Some(ms) = crate::model::recommended_audio_delay_ms(&profile, &devices) {
+        if ms > 0 {
+            println!();
+            println!(
+                "  Lip sync      mpv --audio-delay=-{:.3}  (slowest path ≈ {ms} ms)",
+                ms as f64 / 1000.0
+            );
+        }
+    }
+
     if !warnings.is_empty() {
         println!();
         println!("  Warnings");
@@ -223,6 +239,78 @@ pub fn cmd_status() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// duet lip-sync
+// ---------------------------------------------------------------------------
+
+pub fn cmd_lip_sync() -> Result<()> {
+    let config = config::load()?;
+    let profile = config.active_profile().clone();
+    let mut backend = PipeWireBackend::new();
+    let devices = backend.list_devices()?;
+
+    println!("Lip sync");
+    println!();
+    let name_width = profile
+        .listeners
+        .iter()
+        .map(|listener| listener.name.chars().count())
+        .max()
+        .unwrap_or(10)
+        .max(10)
+        + 2;
+    for listener in &profile.listeners {
+        let Some(device_name) = listener.device.as_deref() else {
+            println!("  {:<name_width$} no headphone assigned", listener.name);
+            continue;
+        };
+        let Some(device) = devices.iter().find(|d| d.sink_name == device_name) else {
+            println!(
+                "  {:<name_width$} {} (not connected)",
+                listener.name, device_name
+            );
+            continue;
+        };
+        let link_ms = crate::model::listener_link_delay_ms(device);
+        let link_text = match device.transport_delay_ms {
+            Some(ms) => format!("{ms} ms link"),
+            None if device.is_bluetooth() => format!(
+                "{} ms link (assumed)",
+                crate::model::ASSUMED_BLUETOOTH_DELAY_MS
+            ),
+            None => "wired (0 ms)".to_string(),
+        };
+        println!(
+            "  {:<name_width$} {:<26} {link_text} + {} ms sync = {} ms",
+            listener.name,
+            device.description,
+            listener.delay_ms,
+            link_ms.saturating_add(listener.delay_ms)
+        );
+    }
+
+    println!();
+    match crate::model::recommended_audio_delay_ms(&profile, &devices) {
+        Some(ms) if ms > 0 => {
+            let seconds = ms as f64 / 1000.0;
+            println!("  Recommended player offset: -{seconds:.3} s ({ms} ms slowest path)");
+            println!("    mpv:  mpv --audio-delay=-{seconds:.3} \"movie.mkv\"");
+            println!(
+                "    VLC:  Tools → Track Synchronization → Audio track synchronization: -{ms} ms"
+            );
+        }
+        Some(_) => {
+            println!("  No player offset is needed for the current outputs (0 ms reported).")
+        }
+        None => println!("  Assign at least one connected headphone to get a recommendation."),
+    }
+    println!();
+    println!("  Duet can only add delay; the player must advance the audio to match the picture.");
+    println!("  Use `duet tone` (or the Test tone button) and the per-listener Sync delay to");
+    println!("  line the two headphones up with each other.");
     Ok(())
 }
 
@@ -604,12 +692,18 @@ pub fn cmd_doctor() -> Result<()> {
             .as_deref()
             .or(device.profile.as_deref())
             .unwrap_or("no profile info");
+        let latency = device
+            .transport_delay_ms
+            .filter(|ms| *ms > 0)
+            .map(|ms| format!(" · {ms} ms reported latency"))
+            .unwrap_or_default();
         println!(
-            "  • {}: {} · {} · {}",
+            "  • {}: {} · {} · {}{}",
             device.description,
             device.codec_label().unwrap_or_else(|| "wired".into()),
             crate::model::rate_label(device.rate_hz).unwrap_or_else(|| "unknown rate".into()),
-            profile
+            profile,
+            latency
         );
         for warning in device.warnings() {
             println!("      ! {warning}");

@@ -284,6 +284,7 @@ pub fn parse_devices(sinks_text: &str, cards_text: &str) -> Vec<DeviceInfo> {
             address: raw.props.get("api.bluez5.address").cloned(),
             card_name,
             is_default: false,
+            transport_delay_ms: None,
         });
     }
     // Present headphones first in pickers and listings; wired outputs follow.

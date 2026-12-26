@@ -22,6 +22,7 @@ fn headphone(
         address: Some(address.to_string()),
         card_name: Some(format!("bluez_card.{}", address.replace(':', "_"))),
         is_default,
+        transport_delay_ms: Some(150),
     }
 }
 

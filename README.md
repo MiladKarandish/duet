@@ -26,7 +26,12 @@ a calm GTK4 / libadwaita interface.
 - **Quality at a glance** — active codec, Bluetooth profile, sample rate and
   connection state for each headset, with loud warnings for the things that
   quietly ruin movie nights: headset mode (HFP), a non-48 kHz rate, missing
-  headphones, or both listeners on the same device.
+  headphones, or both listeners on the same device. Reported Bluetooth link
+  latency is shown on each card when the headset provides it.
+- **Lip-sync assistant** — reads the link latency Bluetooth headsets report to
+  BlueZ (AVDTP `Delay`), recommends the exact player offset for the slowest
+  path, copies the ready-made mpv command, and can launch a movie in mpv with
+  `--audio-delay` already applied.
 - **Auto-reconnect** — if a headset drops and comes back, its path is restored
   with the saved volume and delay. If the Duet output vanishes (PipeWire
   restart), the session rebuilds itself.
@@ -54,6 +59,7 @@ a calm GTK4 / libadwaita interface.
 | PipeWire (`pipewire`, `pipewire-pulse`) | 1.2+ — tested on 1.6.2 |
 | WirePlumber | 0.5+ |
 | Command-line tools | `pactl`, `pw-cli`, `pw-dump`, `pw-loopback`, `pw-play` (`pulseaudio-utils` + PipeWire tools) |
+| BlueZ D-Bus (`busctl`, optional) | Reads the Bluetooth transport delay used by the Lip Sync dialog; without it Duet assumes 150 ms for Bluetooth |
 | Build only | Rust **1.92+**, GTK 4.12+, libadwaita 1.5+ development packages |
 
 ```bash
@@ -131,19 +137,34 @@ window (or `Ctrl+C` / `SIGTERM` in a terminal) always ends the session cleanly.
 - Wired USB-C DACs have no latency, codec or battery concerns — the highest
   quality path; use the delay slider on the wired listener to match Bluetooth.
 
-### Lip-sync note
+### Lip sync
 
-Bluetooth audio arrives a little *after* the video. Duet can only add delay, so
-relative sync between the two headphones is handled in the app, while the
-overall audio-vs-video offset belongs in the player:
+Bluetooth audio arrives *after* the video, and PipeWire can only add delay —
+it cannot make a Bluetooth headset play earlier. Duet therefore handles the
+two halves separately:
 
-- **mpv:** `mpv --audio-delay=-0.150 movie.mkv` (make it less negative/more
-  positive until lips match — start around −0.15 s for Bluetooth)
-- **VLC:** Tools → Track Synchronization → Audio track synchronization
-- **Browsers** generally cannot be adjusted.
+- **Headphone vs. headphone:** use **Test tone** and each listener's **Sync
+  delay** slider. Duet's delay is purely additive, so the faster headset gets
+  a few milliseconds (or tens of milliseconds) until the clicks land together.
+- **Headphones vs. picture:** open the **Lip Sync…** dialog from the menu. It
+  reads the link latency the headsets report to BlueZ (150 ms for Space One
+  LDAC and Life Note 3i SBC on the test machine), adds each listener's Sync
+  delay, shows the totals, and recommends the player offset for the slowest
+  path:
 
-A guided “flash & click” calibration assistant that measures the delay and
-hands the right value to mpv is planned for v0.2 — see [PLAN.md](PLAN.md).
+  - **Open movie in mpv…** chooses a file and starts mpv with the computed
+    `--audio-delay` (for example `-0.150`) already applied.
+  - **Copy mpv command** puts `mpv --audio-delay=-0.150 "movie.mkv"` on the
+    clipboard.
+  - For **VLC**: Tools → Track Synchronization → Audio track synchronization:
+    `-150` ms.
+  - Browsers generally cannot be adjusted.
+
+  Fine-tune while watching by changing `audio-delay` in 20 ms steps (negative
+  values advance audio). When a Bluetooth headset does not report a latency,
+  Duet falls back to a typical 150 ms and says so.
+
+<img src="screenshots/lip-sync.png" alt="Duet Lip Sync dialog" width="560">
 
 ## CLI
 
@@ -158,6 +179,7 @@ duet status              Session state, listeners, streams and warnings
 duet stop                End a running session, or clean up after a crash
 duet doctor              Environment, devices and Bluetooth quality checks
 duet tone                Play the sync test tone through a running session
+duet lip-sync            Show reported link latencies and the recommended player offset
 ```
 
 `duet stop` asks a live session's owning process to finish (SIGTERM, which Duet
@@ -239,6 +261,7 @@ Project layout:
 src/model.rs          listeners, profiles, devices, quality checks
 src/config.rs         load/save + paths
 src/runtime.rs        session record for crash recovery / `duet stop`
+src/bluez.rs          reads reported Bluetooth transport latency via busctl
 src/audio/parse.rs    pure parsers for pactl output (fixtures in tests)
 src/audio/pipewire.rs real backend (pactl, pw-cli, pw-dump, pw-loopback, pw-play)
 src/audio/mock.rs     in-memory backend for engine tests and --demo
@@ -254,9 +277,13 @@ data/                 desktop entry, icon, AppStream metainfo
 
 - Bluetooth audio adds ~100–300 ms of latency; relative sync is solved here,
   absolute A/V lip-sync still needs the player-side offset described above.
-- Lip-sync calibration assistant, per-listener parametric EQ, per-app routing,
-  global hotkeys/tray and a cross-PC bridge are planned (see
-  [PLAN.md](PLAN.md)); voice effects are out of scope for now.
+- A “flash & click” acoustic calibration to refine device-reported latency,
+  per-listener parametric EQ, per-app routing, global hotkeys/tray and a
+  cross-PC bridge are planned (see [PLAN.md](PLAN.md)); voice effects are out of
+  scope for now.
+- The lip-sync recommendation is only as good as the latency the headset
+  reports; wired outputs need no correction and Bluetooth headsets without a
+  report fall back to 150 ms.
 
 ## License
 

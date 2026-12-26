@@ -32,6 +32,8 @@ enum Command {
     Doctor,
     /// Play the sync test tone through a running session
     Tone,
+    /// Show reported Bluetooth latency and the recommended player lip-sync offset
+    LipSync,
 }
 
 fn main() {
@@ -53,6 +55,7 @@ fn main() {
                     Command::Stop => duet::cli::cmd_stop(),
                     Command::Doctor => duet::cli::cmd_doctor(),
                     Command::Tone => duet::cli::cmd_tone(),
+                    Command::LipSync => duet::cli::cmd_lip_sync(),
                 }
             }
         }

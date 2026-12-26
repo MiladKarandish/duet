@@ -1232,6 +1232,7 @@ mod tests {
                 address: Some("AA".into()),
                 card_name: Some("bluez_card.AA".into()),
                 is_default: true,
+                transport_delay_ms: None,
             },
             DeviceInfo {
                 sink_name: "bluez_output.BB.1".into(),
@@ -1245,6 +1246,7 @@ mod tests {
                 address: Some("BB".into()),
                 card_name: Some("bluez_card.BB".into()),
                 is_default: false,
+                transport_delay_ms: None,
             },
             DeviceInfo {
                 sink_name: "alsa_output.builtin.analog-stereo".into(),
@@ -1258,6 +1260,7 @@ mod tests {
                 address: None,
                 card_name: None,
                 is_default: false,
+                transport_delay_ms: None,
             },
         ]
     }
@@ -1848,6 +1851,26 @@ mod tests {
         );
         assert!(f.mock.loopback_capture_linked("duet_a"));
         assert_eq!(after.volume, Some(70), "volume must be re-applied");
+    }
+
+    #[test]
+    fn reported_transport_delay_feeds_devices_and_lip_sync_recommendation() {
+        let mut f = fixture();
+        f.mock.set_transport_delay("AA", 150);
+        f.mock.set_transport_delay("Bb", 150); // case-insensitive MAC lookup
+        f.engine.tick();
+        let snap = f.engine.snapshot();
+        let space_one = snap
+            .devices
+            .iter()
+            .find(|d| d.sink_name == "bluez_output.AA.1")
+            .unwrap();
+        assert_eq!(space_one.transport_delay_ms, Some(150));
+        assert_eq!(
+            crate::model::recommended_audio_delay_ms(&snap.profile, &snap.devices),
+            Some(290),
+            "150 ms reported link + 140 ms sync delay on listener B is the slowest path"
+        );
     }
 
     #[test]

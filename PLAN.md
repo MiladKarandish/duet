@@ -119,12 +119,15 @@ stays device-agnostic.
 - **Relative sync (headphone vs. headphone):** the faster path gets a delay so
   both listeners hear the same sample at the same time. Test tone + per-listener
   Delay slider. Calibration persists per profile.
-- **Absolute A/V sync (both Bluetooth paths are late vs. video):** PipeWire can
-  only add delay, not remove it. Duet will measure perceived audio latency with
-  a "flash & click" calibration and then help the player compensate:
-  - mpv: launch helper / copyable `--audio-delay=-<seconds>` command
-  - VLC: exact desync value for Track Synchronization
-  - Browsers cannot be adjusted; the calibration dialog explains the limit.
+- **Absolute A/V sync (Bluetooth paths are late vs. video):** PipeWire can only
+  add delay, not remove it. Duet reads the transport latency headsets report
+  over BlueZ (AVDTP `Delay`, via `busctl`), adds each listener's sync delay,
+  and takes the slowest path as the player offset. The **Lip Sync…** dialog
+  shows the per-listener totals, copies the mpv `--audio-delay=-<seconds>`
+  command, and can launch a movie in mpv with that offset applied; it also
+  gives the VLC Track Synchronization value. When no latency is reported for a
+  Bluetooth output, Duet assumes 150 ms and says so. A "flash & click"
+  acoustic calibration to refine the reported value remains future work.
 - **Drift:** PipeWire resamples non-clock-driving sinks to the graph clock;
   loopback delay stays constant. A "re-sync" action restarts the loopbacks if
   drift is ever audible.
@@ -178,9 +181,11 @@ A single calm window, native GNOME look:
   - delay control (slider + numeric ms, fine ±5 ms steppers),
   - live status: `Connected · LDAC · 48 kHz · a2dp-sink` or warning pill
     (`Headset mode (HFP) — playback quality is reduced`, `Disconnected`).
-- **Sound check:** `Play test tone` (shared ticks through both headsets).
-  The `Lip-sync calibration…` dialog is planned for Phase 3; until then the
-  menu's **Sync Guide** explains the player-side offset.
+- **Sound check:** `Play test tone` (shared ticks through both headsets) and
+  the menu's **Lip Sync…** dialog (per-listener link + sync totals,
+  recommended player offset, copy mpv command, open movie in mpv).
+- **Latency hint:** each Bluetooth card shows the reported link latency
+  (`Reported Bluetooth latency: ~150 ms`) when the headset provides it.
 - **Quality tips:** contextual `AdwBanner`/toast for HFP, missing device,
   non-48 kHz rate, or shared-adapter mismatch.
 - **Menu:** About Duet, Preferences (open config folder / restore defaults),
@@ -207,6 +212,7 @@ duet status              # what is playing where; listeners; delays; health
 duet stop                # stop a running session / clean stale Duet state
 duet doctor              # environment & quality checks
 duet tone                # play the sync test tone once
+duet lip-sync            # reported link latencies + recommended player offset
 ```
 
 ---
@@ -220,6 +226,7 @@ src/
   model.rs           Listener, Profile, AppConfig, DeviceInfo, quality warnings
   config.rs          load/save (atomic), XDG paths
   runtime.rs         session record for crash recovery and `duet stop`
+  bluez.rs           BlueZ transport latency reader (busctl JSON) + fallbacks
   demo.rs            two simulated headphones for `duet --demo`
   audio/
     mod.rs           AudioBackend trait + shared types
@@ -302,6 +309,15 @@ The engine logic for two paths is also covered by the mock suite; wired
 outputs, Bluetooth/wired mixes and disconnect/reconnect were verified in
 earlier runs.
 
+**Lip-sync validation.** `duet devices`, `duet doctor`, `duet status` and
+`duet lip-sync` were checked live with both Soundcore headsets connected:
+BlueZ reported 150 ms for each transport, and the computed recommendation was
+`mpv --audio-delay=-0.150`. The Lip Sync dialog was rendered in demo mode and
+inspected by screenshot; the mock backend's preset 150 ms link latencies are
+used there so the dialog shows the additive link + sync totals. 65 unit tests
+cover the BlueZ JSON parser (active/idle/malformed transports), the delay-map
+and fallback logic, and the recommendation calculation.
+
 **Live-validation bug fixed (v0.1).** On the first real two-headphone session
 there was no sound: `pw-loopback --capture=duet_mix.monitor` silently links the
 capture stream to the *default source* (Space One's monitor) unless
@@ -317,10 +333,18 @@ not streaming while the Space One ran LDAC; switching it to A2DP SBC (the
 known-stable combination) resolved it, and a 150 ms delay on the faster
 Life Note 3i path compensates for the LDAC headset arriving later.
 
-### Phase 3 — Sync assistant (v0.2) — next
-- [ ] Lip-sync calibration dialog (flash & click, measured latency)
-- [ ] mpv launch helper / copyable `--audio-delay` command; VLC instructions
-- [ ] Per-profile lip-sync offset & optional auto-apply via mpv IPC
+### Phase 3 — Sync assistant ✅ (v0.2, except future refinements)
+- [x] Read Bluetooth transport latency from BlueZ (`org.bluez.MediaTransport1`
+      `Delay` via `busctl --json`), map it to outputs, show it on listener
+      cards, `duet devices`, `duet doctor`, `duet status`
+- [x] `recommended_audio_delay_ms`: slowest path of (reported link latency +
+      per-listener sync delay), with a 150 ms fallback for unreported Bluetooth
+- [x] **Lip Sync…** dialog: per-listener totals, recommended player offset,
+      copy mpv command to clipboard, “Open movie in mpv…” with the computed
+      `--audio-delay`, VLC instructions, wired/unknown-latency messaging
+- [x] `duet lip-sync` CLI command with the same latency table and commands
+- [ ] Flash & click acoustic calibration (measured perceived latency)
+- [ ] Per-profile lip-sync offset & automatic live trim over mpv IPC
 - [ ] Optional drift "re-sync" action (restart loopbacks) exposed in the UI
 
 ### Phase 4 — Depth (v0.3+)

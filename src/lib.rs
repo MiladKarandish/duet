@@ -1,6 +1,7 @@
 //! Duet — movie nights for two on Linux, built on PipeWire.
 
 pub mod audio;
+pub mod bluez;
 pub mod cli;
 pub mod config;
 pub mod demo;
