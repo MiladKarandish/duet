@@ -227,6 +227,9 @@ src/
   config.rs          load/save (atomic), XDG paths
   runtime.rs         session record for crash recovery and `duet stop`
   bluez.rs           BlueZ transport latency reader (busctl JSON) + fallbacks
+  qr.rs              dependency-free QR encoder (version 5-M) for remote links
+  remote.rs          opt-in LAN phone remote: token HTTP server, JSON API
+  remote/app.html    embedded mobile control page (no external assets)
   demo.rs            two simulated headphones for `duet --demo`
   audio/
     mod.rs           AudioBackend trait + shared types
@@ -360,10 +363,35 @@ Life Note 3i path compensates for the LDAC headset arriving later.
       switches; excluded apps are moved straight to the output Duet took over,
       new streams of excluded apps are kept out during start/reconcile, and the
       exclusion list is persisted in `Profile.excluded_apps`
+- [x] Phone remote: **Phone Remote…** dialog with opt-in on/off switch and a
+      QR code + copyable link per listener. Embedded mobile page controls only
+      that listener's volume, mute and sync delay. Local HTTP server binds an
+      ephemeral port only while enabled; fresh 128-bit tokens per enable are
+      kept in memory, rotate when re-enabled, and are revoked when a listener
+      is removed or the remote is switched off / Duet quits. Request limits:
+      1 KiB body, 8 KiB headers, 5 s total receive deadline, JSON-only POSTs,
+      per-connection timeouts, connection cap, strict CSP/no-store headers.
+      Works behind VPNs: LAN IPv4 detection prefers the physical adapter over
+      tun/bridge/docker interfaces. No new crate dependencies (QR encoder is in
+      `src/qr.rs`).
+- [ ] Per-listener parametric EQ — considered and intentionally skipped;
+      generic EQ apps already cover it. Focus stays on Duet-specific features.
 - [ ] Tray icon, systemd user service, desktop-global shortcuts (in-app
       shortcuts are done)
 - [ ] Cross-PC "second listener over Wi-Fi" (Snapcast integration)
 - [ ] Voice effects for the mic (separate subsystem, later)
+
+**Phone remote validation.** Unit tests cover QR encoding (geometry, RS
+divisibility, capacity), token lifecycle, HTTP routing, state updates, request
+rejection (bad token, wrong method/content type, malformed/out-of-range JSON,
+oversized bodies, missing Content-Length), listener add/remove, and socket
+shutdown; the generated QR symbols were also decoded independently with
+`zxing-cpp` (including cropped straight from the rendered dialog screenshot).
+An end-to-end run against real PipeWire (temporary config, Space One active)
+drove volume 70→42, mute on/off and sync delay 0→30 ms through the HTTP API,
+confirmed the loopback restarted with `--delay=0.030`, and confirmed the state
+round-trip. The mobile page was then exercised in headless Chrome at phone
+size (buttons, mute and slider update the live engine; visuals checked).
 
 ## 9. Testing & verification
 

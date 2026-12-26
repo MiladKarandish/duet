@@ -7,6 +7,8 @@ pub mod config;
 pub mod demo;
 pub mod engine;
 pub mod model;
+pub mod qr;
+pub mod remote;
 pub mod runtime;
 pub mod tone;
 pub mod worker;

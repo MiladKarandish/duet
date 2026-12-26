@@ -20,6 +20,8 @@ use crate::audio::AudioBackend;
 use crate::config;
 use crate::demo;
 use crate::engine::{Engine, ListenerStatus, Snapshot};
+use crate::qr::{self, QrCode};
+use crate::remote::{RemoteLink, RemoteServer};
 use crate::runtime;
 use crate::worker::{self, EngineCommand};
 
@@ -93,6 +95,7 @@ struct Widgets {
     master_pending: Cell<Option<(u8, Instant)>>,
     master_debounce: Debounced<u8>,
     cards: Vec<Rc<ListenerCard>>,
+    remote_menu_label: gtk::Label,
 }
 
 struct App {
@@ -100,6 +103,9 @@ struct App {
     window: adw::ApplicationWindow,
     widgets: Widgets,
     state: UiState,
+    /// The phone-remote HTTP server, present only while the user has switched
+    /// it on. Dropping it closes the listening socket.
+    remote: RefCell<Option<RemoteServer>>,
 }
 
 impl App {
@@ -111,8 +117,56 @@ impl App {
         self.state.last.borrow().clone()
     }
 
+    fn remote_enabled(&self) -> bool {
+        self.remote.borrow().is_some()
+    }
+
+    fn remote_links(&self) -> Vec<RemoteLink> {
+        self.remote
+            .borrow()
+            .as_ref()
+            .map(RemoteServer::links)
+            .unwrap_or_default()
+    }
+
+    /// Start the opt-in phone remote. Every listener receives a fresh token;
+    /// nothing listens on the network until this succeeds.
+    fn enable_remote(&self) -> Result<()> {
+        let mut slot = self.remote.borrow_mut();
+        if slot.is_some() {
+            return Ok(());
+        }
+        let snapshot = self
+            .snapshot()
+            .context("Duet is still starting — try again in a moment")?;
+        let server = RemoteServer::start(self.cmd_tx.clone(), &snapshot)?;
+        *slot = Some(server);
+        Ok(())
+    }
+
+    fn disable_remote(&self) {
+        self.remote.borrow_mut().take();
+    }
+
+    /// Keep the menu label honest about whether the phone remote is listening.
+    fn refresh_remote_menu(&self) {
+        let text = if self.remote_enabled() {
+            "Phone Remote (On)…"
+        } else {
+            "Phone Remote…"
+        };
+        if self.widgets.remote_menu_label.text() != text {
+            self.widgets.remote_menu_label.set_text(text);
+        }
+    }
+
     /// Apply a new engine snapshot to the whole window.
     fn refresh(&self, snapshot: Snapshot) {
+        // Keep the phone remote's view of the engine current.
+        if let Some(server) = self.remote.borrow().as_ref() {
+            server.update_from_snapshot(&snapshot);
+        }
+        self.refresh_remote_menu();
         let w = &self.widgets;
 
         // Hero texts.
@@ -876,6 +930,301 @@ fn show_apps_dialog(app: &Rc<App>) {
     dialog.present(Some(&app.window));
 }
 
+/// Size of the QR code widget in the Phone Remote dialog.
+const QR_WIDGET_PIXELS: i32 = 200;
+
+/// The Phone Remote dialog state: the switch, the container that holds the
+/// per-listener QR cards, and an inline error label.
+struct RemoteDialogUi {
+    app: Rc<App>,
+    switch: gtk::Switch,
+    links_box: gtk::Box,
+    error: gtk::Label,
+    updating: Cell<bool>,
+}
+
+impl RemoteDialogUi {
+    fn refresh_links(&self) {
+        while let Some(child) = self.links_box.first_child() {
+            self.links_box.remove(&child);
+        }
+        let links = self.app.remote_links();
+        self.links_box.set_visible(!links.is_empty());
+        for link in links {
+            let card = build_remote_link_card(&link);
+            self.links_box.append(&card);
+        }
+    }
+
+    fn toggle(&self, active: bool) {
+        if self.updating.get() {
+            return;
+        }
+        if active {
+            match self.app.enable_remote() {
+                Ok(()) => {
+                    self.error.set_visible(false);
+                }
+                Err(err) => {
+                    self.error
+                        .set_text(&format!("Could not start the phone remote: {err:#}"));
+                    self.error.set_visible(true);
+                    self.updating.set(true);
+                    self.switch.set_active(false);
+                    self.updating.set(false);
+                    self.links_box.set_visible(false);
+                    return;
+                }
+            }
+        } else {
+            self.app.disable_remote();
+            self.error.set_visible(false);
+        }
+        self.app.refresh_remote_menu();
+        self.refresh_links();
+    }
+}
+
+/// One listener's card in the Phone Remote dialog: QR code, name, URL and a
+/// copy button.
+fn build_remote_link_card(link: &RemoteLink) -> gtk::Box {
+    let card = gtk::Box::new(gtk::Orientation::Horizontal, 18);
+    card.add_css_class("card");
+    card.add_css_class("duet-remote-card");
+
+    match qr::encode(&link.url) {
+        Ok(code) => card.append(&build_qr_area(code)),
+        Err(err) => {
+            let fallback = gtk::Label::new(Some(&format!(
+                "Could not draw the QR code ({err}). Use the link on the right."
+            )));
+            fallback.set_wrap(true);
+            fallback.set_max_width_chars(20);
+            fallback.add_css_class("duet-caption");
+            card.append(&fallback);
+        }
+    }
+
+    let info = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    info.set_hexpand(true);
+    info.set_valign(gtk::Align::Center);
+
+    let name = gtk::Label::new(Some(&link.listener_name));
+    name.set_xalign(0.0);
+    name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    name.set_tooltip_text(Some(&link.listener_name));
+    name.add_css_class("duet-remote-name");
+
+    let hint = gtk::Label::new(Some("Scan with the phone camera"));
+    hint.set_xalign(0.0);
+    hint.add_css_class("duet-caption");
+
+    let url_label = gtk::Label::new(Some(&link.url));
+    url_label.set_xalign(0.0);
+    url_label.set_wrap(true);
+    url_label.set_wrap_mode(gtk::pango::WrapMode::Char);
+    url_label.set_selectable(true);
+    url_label.set_tooltip_text(Some(
+        "Open this address in the phone's browser if the camera cannot scan the code",
+    ));
+    url_label.add_css_class("duet-remote-url");
+
+    let copy_button = gtk::Button::with_label("Copy link");
+    copy_button.set_halign(gtk::Align::Start);
+    copy_button.set_tooltip_text(Some("Copy this listener's private link"));
+    {
+        let url = link.url.clone();
+        copy_button.connect_clicked(move |button| {
+            if let Some(display) = gtk::gdk::Display::default() {
+                display.clipboard().set_text(&url);
+                button.set_label("Copied");
+                let button = button.clone();
+                glib::timeout_add_local_once(Duration::from_millis(1400), move || {
+                    button.set_label("Copy link");
+                });
+            }
+        });
+    }
+
+    info.append(&name);
+    info.append(&hint);
+    info.append(&url_label);
+    info.append(&copy_button);
+    card.append(&info);
+    card
+}
+
+/// A crisp, vector-rendered QR code with a white quiet zone.
+fn build_qr_area(code: QrCode) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::new();
+    area.set_content_width(QR_WIDGET_PIXELS);
+    area.set_content_height(QR_WIDGET_PIXELS);
+    area.set_halign(gtk::Align::Center);
+    area.set_valign(gtk::Align::Center);
+    area.set_tooltip_text(Some("Scan this code with the listener's phone camera"));
+    area.set_draw_func(move |_, cr, width, height| {
+        draw_qr(cr, &code, width, height);
+    });
+    area
+}
+
+fn draw_qr(cr: &gtk::cairo::Context, code: &QrCode, width: i32, height: i32) {
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    let width = f64::from(width);
+    let height = f64::from(height);
+    // White rounded tile so the code stays scannable in dark themes too.
+    let radius = 14.0_f64;
+    cr.new_sub_path();
+    cr.arc(width - radius, radius, radius, -FRAC_PI_2, 0.0);
+    cr.arc(width - radius, height - radius, radius, 0.0, FRAC_PI_2);
+    cr.arc(radius, height - radius, radius, FRAC_PI_2, PI);
+    cr.arc(radius, radius, radius, PI, 3.0 * FRAC_PI_2);
+    cr.close_path();
+    cr.set_source_rgb(1.0, 1.0, 1.0);
+    let _ = cr.fill();
+
+    let quiet = qr::QUIET_ZONE;
+    let total = (code.size() + 2 * quiet) as f64;
+    let scale = (width.min(height) / total).floor().max(1.0);
+    let side = scale * total;
+    let ox = ((width - side) / 2.0).floor();
+    let oy = ((height - side) / 2.0).floor();
+    cr.set_source_rgb(0.07, 0.07, 0.09);
+    for y in 0..code.size() {
+        for x in 0..code.size() {
+            if code.is_dark(x, y) {
+                cr.rectangle(
+                    ox + (x + quiet) as f64 * scale,
+                    oy + (y + quiet) as f64 * scale,
+                    scale,
+                    scale,
+                );
+            }
+        }
+    }
+    let _ = cr.fill();
+}
+
+/// The Phone Remote dialog: opt-in switch and one QR card per listener.
+fn show_remote_dialog(app: &Rc<App>) {
+    let dialog = adw::Dialog::builder()
+        .title("Phone Remote")
+        .content_width(624)
+        .content_height(744)
+        .follows_content_size(false)
+        .build();
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 14);
+    content.set_margin_top(12);
+    content.set_margin_bottom(20);
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+
+    // AdwDialog has no built-in header: provide a title row with a close
+    // button so it is obvious how to dismiss the panel (Esc also works).
+    let heading_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let heading = gtk::Label::new(Some("Phone Remote"));
+    heading.set_xalign(0.0);
+    heading.set_hexpand(true);
+    heading.add_css_class("duet-remote-heading");
+    let close_button = gtk::Button::from_icon_name("window-close-symbolic");
+    close_button.add_css_class("flat");
+    close_button.add_css_class("circular");
+    close_button.set_valign(gtk::Align::Center);
+    close_button.set_tooltip_text(Some("Close"));
+    {
+        let dialog_for_close = dialog.clone();
+        close_button.connect_clicked(move |_| {
+            dialog_for_close.close();
+        });
+    }
+    heading_row.append(&heading);
+    heading_row.append(&close_button);
+    content.append(&heading_row);
+
+    let intro = gtk::Label::new(Some(
+        "Let each listener control their own volume, mute and sync delay from a phone on the same Wi‑Fi. No app to install — just scan the QR code with the phone camera.",
+    ));
+    intro.set_xalign(0.0);
+    intro.set_wrap(true);
+    intro.add_css_class("duet-small");
+    content.append(&intro);
+
+    // ---- Enable switch -----------------------------------------------------
+    let toggle_card = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    toggle_card.add_css_class("card");
+    toggle_card.add_css_class("duet-remote-toggle");
+    let toggle_text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    toggle_text.set_hexpand(true);
+    let toggle_title = gtk::Label::new(Some("Phone remote"));
+    toggle_title.set_xalign(0.0);
+    toggle_title.add_css_class("duet-remote-title");
+    let toggle_subtitle = gtk::Label::new(Some(
+        "Off by default. New private links are created every time you turn this on.",
+    ));
+    toggle_subtitle.set_xalign(0.0);
+    toggle_subtitle.set_wrap(true);
+    toggle_subtitle.add_css_class("duet-caption");
+    toggle_text.append(&toggle_title);
+    toggle_text.append(&toggle_subtitle);
+    let switch = gtk::Switch::new();
+    switch.set_valign(gtk::Align::Center);
+    switch.set_active(app.remote_enabled());
+    switch.set_tooltip_text(Some("Turn the phone remote on or off"));
+    toggle_card.append(&toggle_text);
+    toggle_card.append(&switch);
+    content.append(&toggle_card);
+
+    let error = gtk::Label::new(None);
+    error.set_xalign(0.0);
+    error.set_wrap(true);
+    error.add_css_class("duet-small");
+    error.add_css_class("duet-remote-error");
+    error.set_visible(false);
+    content.append(&error);
+
+    let links_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    content.append(&links_box);
+
+    let footer = gtk::Label::new(Some(
+        "Only devices on this Wi‑Fi with a listener's link can change that listener's volume and delay. Turn the remote off or quit Duet to revoke access.",
+    ));
+    footer.set_xalign(0.0);
+    footer.set_wrap(true);
+    footer.add_css_class("duet-caption");
+    content.append(&footer);
+
+    let clamp = adw::Clamp::new();
+    clamp.set_maximum_size(580);
+    clamp.set_tightening_threshold(480);
+    clamp.set_child(Some(&content));
+
+    let scrolled = gtk::ScrolledWindow::new();
+    scrolled.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scrolled.set_vexpand(true);
+    scrolled.set_child(Some(&clamp));
+
+    let ui = Rc::new(RemoteDialogUi {
+        app: Rc::clone(app),
+        switch: switch.clone(),
+        links_box,
+        error,
+        updating: Cell::new(false),
+    });
+    ui.refresh_links();
+
+    {
+        let ui = Rc::clone(&ui);
+        switch.connect_active_notify(move |switch| {
+            ui.toggle(switch.is_active());
+        });
+    }
+
+    dialog.set_child(Some(&scrolled));
+    dialog.present(Some(&app.window));
+}
+
 fn load_css() {
     let Some(display) = gtk::gdk::Display::default() else {
         return;
@@ -889,7 +1238,7 @@ fn load_css() {
     );
 }
 
-fn menu_item(icon: &str, label: &str) -> gtk::Button {
+fn menu_item_with_label(icon: &str, label: &str) -> (gtk::Button, gtk::Label) {
     let button = gtk::Button::new();
     button.add_css_class("flat");
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -900,7 +1249,11 @@ fn menu_item(icon: &str, label: &str) -> gtk::Button {
     row.append(&image);
     row.append(&text);
     button.set_child(Some(&row));
-    button
+    (button, text)
+}
+
+fn menu_item(icon: &str, label: &str) -> gtk::Button {
+    menu_item_with_label(icon, label).0
 }
 
 fn icon_label_button(icon: &str, label: &str) -> (gtk::Button, gtk::Image, gtk::Label) {
@@ -1078,6 +1431,10 @@ fn build_app(
     item_apps.set_tooltip_text(Some(
         "Choose which apps play through Duet and which bypass it",
     ));
+    let (item_remote, remote_menu_label) = menu_item_with_label("phone-symbolic", "Phone Remote…");
+    item_remote.set_tooltip_text(Some(
+        "Let each listener control their own volume and delay from a phone",
+    ));
     let item_resync = menu_item("view-refresh-symbolic", "Re-sync Audio");
     item_resync.set_tooltip_text(Some(
         "Restart both headphone audio paths (fixes stuck or drifting sound)",
@@ -1091,6 +1448,7 @@ fn build_app(
     menu_box.append(&item_delete);
     menu_box.append(&sep1);
     menu_box.append(&item_apps);
+    menu_box.append(&item_remote);
     menu_box.append(&item_resync);
     menu_box.append(&item_sync);
     menu_box.append(&sep2);
@@ -1146,11 +1504,13 @@ fn build_app(
             master_pending: Cell::new(None),
             master_debounce,
             cards,
+            remote_menu_label,
         },
         state: UiState {
             last: RefCell::new(None),
             updating: Cell::new(false),
         },
+        remote: RefCell::new(None),
     });
 
     // ---- Signals: hero -----------------------------------------------------
@@ -1289,6 +1649,15 @@ fn build_app(
     {
         let app = Rc::clone(&app);
         let popover = menu_popover.clone();
+        item_remote.connect_clicked(move |_| {
+            popover.popdown();
+            let app_dialog = Rc::clone(&app);
+            show_remote_dialog(&app_dialog);
+        });
+    }
+    {
+        let app = Rc::clone(&app);
+        let popover = menu_popover.clone();
         item_resync.connect_clicked(move |_| {
             popover.popdown();
             app.send(EngineCommand::Resync);
@@ -1330,6 +1699,7 @@ fn build_app(
         let app = Rc::clone(&app);
         let window = app.window.clone();
         window.connect_close_request(move |_| {
+            app.disable_remote();
             app.send(EngineCommand::Quit);
             glib::Propagation::Proceed
         });
@@ -1413,6 +1783,27 @@ fn present_window(
         let app = Rc::clone(&app);
         let _ = glib::timeout_add_local(Duration::from_millis(900), move || {
             show_lip_sync_dialog(&app);
+            glib::ControlFlow::Break
+        });
+    }
+
+    // Development helper: open the phone-remote dialog shortly after launch
+    // (DUET_OPEN_REMOTE=1). With DUET_REMOTE_ON=1 the remote is also enabled
+    // and its links are printed so scripted end-to-end checks can use them.
+    if std::env::var_os("DUET_OPEN_REMOTE").is_some() {
+        let app = Rc::clone(&app);
+        let _ = glib::timeout_add_local(Duration::from_millis(900), move || {
+            if std::env::var_os("DUET_REMOTE_ON").is_some() {
+                match app.enable_remote() {
+                    Ok(()) => {
+                        for link in app.remote_links() {
+                            eprintln!("DUET_REMOTE_LINK {} {}", link.listener_id, link.url);
+                        }
+                    }
+                    Err(err) => eprintln!("could not enable the phone remote: {err:#}"),
+                }
+            }
+            show_remote_dialog(&app);
             glib::ControlFlow::Break
         });
     }

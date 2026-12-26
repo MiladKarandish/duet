@@ -155,3 +155,39 @@
   min-height: 30px;
   padding: 0;
 }
+
+.duet-remote-toggle {
+  padding: 14px 16px;
+  border-radius: 18px;
+}
+
+.duet-remote-title {
+  font-weight: 700;
+  font-size: 11pt;
+}
+
+.duet-remote-card {
+  padding: 14px 16px;
+  border-radius: 18px;
+}
+
+.duet-remote-name {
+  font-weight: 800;
+  font-size: 13pt;
+}
+
+.duet-remote-url {
+  font-family: monospace;
+  font-size: 8.5pt;
+  opacity: 0.72;
+}
+
+.duet-remote-error {
+  color: @error_color;
+  font-weight: 600;
+}
+
+.duet-remote-heading {
+  font-size: 16pt;
+  font-weight: 800;
+}

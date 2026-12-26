@@ -36,6 +36,10 @@ a calm GTK4 / libadwaita interface.
   producing audio and lets you keep chosen ones out of Duet (they play directly
   to your usual output) or send them back through both headphones. Rules are
   saved in the profile and apply to new streams automatically.
+- **Phone remote** — **Phone Remote…** in the menu shows a private QR code for
+  each listener. They scan it with a phone on the same Wi‑Fi (no app to
+  install) to control their own volume, mute and sync delay. Off by default;
+  fresh links are generated every time it is switched on.
 - **Auto-reconnect** — if a headset drops and comes back, its path is restored
   with the saved volume and delay. If the Duet output vanishes (PipeWire
   restart), the session rebuilds itself.
@@ -124,9 +128,10 @@ GitHub Release.
    previous output, playing apps are handed back, and the temporary devices
    are removed.
 
-Useful menus: **New / Rename / Delete Profile** and **Sync Guide** live behind
-the menu button in the header bar — plus **About** and **Quit**. Closing the
-window (or `Ctrl+C` / `SIGTERM` in a terminal) always ends the session cleanly.
+The header-bar menu holds **New / Rename / Delete Profile**, **Playing Apps…**,
+**Phone Remote…**, **Re-sync Audio**, **Lip Sync…**, **About** and **Quit**.
+Closing the window (or `Ctrl+C` / `SIGTERM` in a terminal) always ends the
+session cleanly.
 
 ### Bluetooth tips for a shared adapter
 
@@ -182,6 +187,35 @@ two halves separately:
   Audio** in the menu restarts both headphone paths without ending the session.
 
 <img src="screenshots/lip-sync.png" alt="Duet Lip Sync dialog" width="560">
+
+### Phone remote
+
+Each listener can use their own phone as a remote control — useful when one
+person is across the room and the laptop is not within reach. No app or account
+is needed.
+
+1. Open **Phone Remote…** from the menu and switch **Phone remote** on.
+2. Duet shows one card per listener with a QR code and link. Each listener
+   scans their own code with the phone camera, or opens the copied link.
+3. The page shows that listener's name and live status, with big touch
+   controls for **Volume**, **Mute** and **Sync delay** (slider plus ±5 ms
+   buttons). Changes apply immediately; if Movie Night is not running, they are
+   saved in the profile for the next start.
+4. Turn the switch off, or quit Duet, to stop the server and revoke every link.
+
+How it works: the remote is a small HTTP server inside Duet that only starts
+when you switch it on. It binds an ephemeral port on this computer, serves an
+embedded mobile page (no external assets), and talks only to the engine's
+command queue. Each listener's link carries a fresh random 128-bit token made
+when you enable the remote; tokens are replaced on every enable and never
+written to disk. The phone must be on the same Wi‑Fi/Ethernet network and the
+router must allow devices to talk to each other (guest networks / AP isolation
+can block this). Links use plain HTTP on your local network, so treat them as
+private to that network and only enable the remote on networks you trust.
+
+<p align="center">
+  <img src="screenshots/remote.png" alt="Duet Phone Remote dialog with a QR code per listener" width="560">
+</p>
 
 ## Keyboard shortcuts
 
@@ -293,6 +327,9 @@ src/model.rs          listeners, profiles, devices, quality checks
 src/config.rs         load/save + paths
 src/runtime.rs        session record for crash recovery / `duet stop`
 src/bluez.rs          reads reported Bluetooth transport latency via busctl
+src/qr.rs             self-contained QR encoder for phone-remote links
+src/remote.rs         opt-in LAN phone remote: token HTTP server + JSON API
+src/remote/app.html   embedded mobile control page (no external assets)
 src/audio/parse.rs    pure parsers for pactl output (fixtures in tests)
 src/audio/pipewire.rs real backend (pactl, pw-cli, pw-dump, pw-loopback, pw-play)
 src/audio/mock.rs     in-memory backend for engine tests and --demo
@@ -308,10 +345,13 @@ data/                 desktop entry, icon, AppStream metainfo
 
 - Bluetooth audio adds ~100–300 ms of latency; relative sync is solved here,
   absolute A/V lip-sync still needs the player-side offset described above.
+- The **phone remote** is local-network HTTP without TLS: a listener's link is
+  a bearer token for that listener's volume, mute and delay only, and should be
+  kept private to your network. It is off by default and links die when you
+  turn it off or quit Duet.
 - A “flash & click” acoustic calibration to refine device-reported latency,
-  per-listener parametric EQ, tray/global desktop hotkeys and a cross-PC
-  bridge are planned (see [PLAN.md](PLAN.md)); voice effects are out of scope
-  for now.
+  tray/global desktop hotkeys and a cross-PC bridge are planned (see
+  [PLAN.md](PLAN.md)); voice effects are out of scope for now.
 - The lip-sync recommendation is only as good as the latency the headset
   reports; wired outputs need no correction and Bluetooth headsets without a
   report fall back to 150 ms.
