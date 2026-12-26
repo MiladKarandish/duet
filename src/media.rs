@@ -55,10 +55,14 @@ pub trait MediaControl: Send + Sync {
 }
 
 /// Real media control backed by mpv IPC and MPRIS.
+///
+/// One mutex guards both the cached status and probing/toggling. Besides
+/// protecting the cache, this serializes detection and actions so a slow
+/// status probe that began before a pause/resume click can never overwrite the
+/// newer result in the cache.
 #[derive(Default)]
 pub struct SystemMediaControl {
     cache: Mutex<Option<(Instant, MediaStatus)>>,
-    action: Mutex<()>,
 }
 
 impl SystemMediaControl {
@@ -78,39 +82,29 @@ impl MediaControl for SystemMediaControl {
 }
 
 fn system_status(control: &SystemMediaControl) -> MediaStatus {
-    {
-        let cache = control
-            .cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((at, status)) = cache.as_ref() {
-            if at.elapsed() < CACHE_TTL {
-                return status.clone();
-            }
-        }
-    }
-    let status = detect_status().unwrap_or_default();
-    store_cache(control, status.clone());
-    status
-}
-
-fn system_toggle(control: &SystemMediaControl) -> Result<MediaStatus> {
-    let _guard = control
-        .action
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let target = detect_target().ok_or_else(|| anyhow!("no controllable media player"))?;
-    let status = target.toggle()?;
-    store_cache(control, status.clone());
-    Ok(status)
-}
-
-fn store_cache(control: &SystemMediaControl, status: MediaStatus) {
     let mut cache = control
         .cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *cache = Some((Instant::now(), status));
+    if let Some((at, status)) = cache.as_ref() {
+        if at.elapsed() < CACHE_TTL {
+            return status.clone();
+        }
+    }
+    let status = detect_status().unwrap_or_default();
+    *cache = Some((Instant::now(), status.clone()));
+    status
+}
+
+fn system_toggle(control: &SystemMediaControl) -> Result<MediaStatus> {
+    let mut cache = control
+        .cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let target = detect_target().ok_or_else(|| anyhow!("no controllable media player"))?;
+    let status = target.toggle()?;
+    *cache = Some((Instant::now(), status.clone()));
+    Ok(status)
 }
 
 #[derive(Debug, Clone)]

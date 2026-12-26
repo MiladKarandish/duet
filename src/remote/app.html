@@ -266,6 +266,7 @@ button.primary:disabled:active { transform: none; }
   let pendingMuteAt = 0;
   let pendingPause = null;
   let pendingPauseAt = 0;
+  let lastPauseSyncAt = 0;
   let pauseMessage = '';
   let volumeTimer = null;
   let volumeQueued = null;
@@ -450,6 +451,7 @@ button.primary:disabled:active { transform: none; }
         state.can_pause = true;
         if (typeof reply.player === 'string') state.player = reply.player;
       }
+      lastPauseSyncAt = performance.now();
       pendingPause = null;
       draw();
     }).catch(() => {
@@ -460,10 +462,19 @@ button.primary:disabled:active { transform: none; }
   });
 
   async function poll() {
+    const startedAt = performance.now();
     try {
       const response = await fetch(api + '/state', { cache: 'no-store', credentials: 'omit' });
       if (!response.ok) throw new Error('HTTP ' + response.status);
-      state = await response.json();
+      const fresh = await response.json();
+      // A poll that began before a pause/resume response may carry older
+      // playback fields; keep the newer local result for those fields.
+      if (state && startedAt < lastPauseSyncAt) {
+        fresh.paused = state.paused;
+        fresh.player = state.player;
+        fresh.can_pause = state.can_pause;
+      }
+      state = fresh;
       const now = performance.now();
       if (!state.can_pause) pauseMessage = '';
       if (pendingVolume !== null && (state.volume === pendingVolume || now - pendingVolumeAt > 2000)) pendingVolume = null;
