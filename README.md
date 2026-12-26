@@ -149,9 +149,9 @@ session cleanly.
   headphone is already connected it is selected automatically, otherwise pick
   one from the card's **Headphone** menu. New phones connect on the next start,
   or right away if the session is already running.
-- Each card is independent: its own headphone, volume, mute, sync delay, test
-  delay and phone-remote link. Lip Sync and `duet status` include every
-  listener and pick the slowest path.
+- Each card is independent: its own headphone, volume, mute, sync delay and
+  phone-remote link. Lip Sync and `duet status` include every listener and
+  pick the slowest path.
 - The trash icon on a card removes that listener from the profile (and stops
   only its loopback if a session is running). The last listener cannot be
   removed. All limits and rules are saved in the profile.

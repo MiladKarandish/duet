@@ -1547,6 +1547,70 @@ mod tests {
     }
 
     #[test]
+    fn four_listeners_each_get_a_unique_token_and_their_own_state() {
+        let mut snapshot = test_snapshot(true, 70, 140);
+        for (id, name, volume, delay) in [("c", "Carol", 60u8, 20u32), ("d", "Drew", 50, 30)] {
+            let mut listener = Listener::new(id, name);
+            listener.volume = volume;
+            listener.delay_ms = delay;
+            snapshot.profile.listeners.push(listener);
+            snapshot.config.profiles[0]
+                .listeners
+                .push(Listener::new(id, name));
+            snapshot.session.listeners.push(ListenerView {
+                id: id.to_string(),
+                name: name.to_string(),
+                device: None,
+                volume,
+                muted: false,
+                delay_ms: delay,
+                status: ListenerStatus::Stopped,
+            });
+        }
+        let (tx, _rx) = mpsc::channel();
+        let server = RemoteServer::start_on(
+            tx,
+            &snapshot,
+            "127.0.0.1:0",
+            "127.0.0.1",
+            Arc::new(FakeMedia::playing("mpv")),
+        )
+        .unwrap();
+        let links = server.links();
+        assert_eq!(links.len(), 4);
+        let tokens: Vec<&str> = links
+            .iter()
+            .map(|link| link.url.rsplit('/').next().unwrap())
+            .collect();
+        let mut unique = tokens.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 4, "every listener needs its own token");
+        assert_eq!(
+            links
+                .iter()
+                .map(|link| link.listener_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Milad", "Sara", "Carol", "Drew"]
+        );
+
+        let addr = server_addr(&links);
+        for (index, link) in links.iter().enumerate() {
+            let token = tokens[index];
+            let (status, _, body) = http(addr, "GET", &format!("/api/{token}/state"), None, b"");
+            assert_eq!(status, 200);
+            let state: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(state["name"], link.listener_name);
+        }
+        // The fourth listener's state reports its own saved values.
+        let (_, _, body) = http(addr, "GET", &format!("/api/{}/state", tokens[3]), None, b"");
+        let state: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(state["volume"], 50);
+        assert_eq!(state["delay_ms"], 30);
+        assert_eq!(state["status"], "Stopped");
+    }
+
+    #[test]
     fn lan_ipv4_prefers_the_physical_lan_adapter_over_vpn_and_bridges() {
         let addresses = "\
 2: enp2s0    inet 192.168.70.106/24 brd 192.168.70.255 scope global dynamic noprefixroute enp2s0

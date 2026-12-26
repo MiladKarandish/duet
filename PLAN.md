@@ -414,7 +414,9 @@ size (buttons, mute and slider update the live engine; visuals checked).
 
 Multi-listener support was verified with the mock audio backend (4 paths with
 independent volumes/mutes/delays, resync, live add/remove, 4-listener cap) and
-in an isolated `--demo` window (2- and 4-card 2×2 layouts); 93 unit tests pass.
+in an isolated `--demo` window (2- and 4-card 2×2 layouts); a temporary live
+session also ran 3 real outputs at once (Space One + HDMI + analog, with
+independent volumes, mute and delays); 95 unit tests pass.
 Real 3–4 headset testing is limited by hardware: the test machine has one
 Bluetooth adapter, and 3–4 simultaneous A2DP links on one adapter are not a
 supported/stable configuration (see README hardware note); wired outputs can

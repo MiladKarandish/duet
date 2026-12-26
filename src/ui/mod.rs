@@ -313,11 +313,12 @@ impl App {
         }
         let at_limit = snapshot.profile.listeners.len() >= MAX_LISTENERS;
         w.add_listener_button.set_sensitive(!at_limit);
-        w.add_listener_button.set_tooltip_text(Some(if at_limit {
-            "This profile already has the maximum of 4 listeners"
+        let add_tooltip = if at_limit {
+            format!("This profile already has the maximum of {MAX_LISTENERS} listeners")
         } else {
-            "Add another headphone and listener"
-        }));
+            "Add another headphone and listener".to_string()
+        };
+        w.add_listener_button.set_tooltip_text(Some(&add_tooltip));
 
         *self.state.last.borrow_mut() = Some(snapshot);
     }
@@ -1424,6 +1425,7 @@ fn build_app(
     add_listener_button.add_css_class("duet-add-listener");
     add_listener_button.set_valign(gtk::Align::Center);
     add_listener_button.set_tooltip_text(Some("Add another headphone and listener"));
+    add_listener_button.update_property(&[gtk::accessible::Property::Label("Add listener")]);
 
     let listeners_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     listeners_header.append(&listeners_heading);

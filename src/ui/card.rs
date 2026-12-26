@@ -165,6 +165,7 @@ impl ListenerCard {
         remove_button.add_css_class("duet-card-remove");
         remove_button.set_valign(gtk::Align::Center);
         remove_button.set_tooltip_text(Some("Remove this listener"));
+        remove_button.update_property(&[gtk::accessible::Property::Label("Remove this listener")]);
         remove_button.set_visible(false);
 
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);

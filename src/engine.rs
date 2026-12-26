@@ -2328,6 +2328,58 @@ mod tests {
     }
 
     #[test]
+    fn add_listener_without_a_spare_headphone_stays_unassigned() {
+        let mut f = fixture();
+        f.engine.tick();
+        // Only the two built-in devices exist and both are already assigned.
+        assert!(f.engine.add_listener());
+        assert!(f.engine.add_listener());
+        let snapshot = f.engine.snapshot();
+        let c = snapshot
+            .profile
+            .listeners
+            .iter()
+            .find(|l| l.id == "c")
+            .unwrap();
+        let d = snapshot
+            .profile
+            .listeners
+            .iter()
+            .find(|l| l.id == "d")
+            .unwrap();
+        assert_eq!(c.name, "Listener C");
+        assert_eq!(d.name, "Listener D");
+        assert!(c.device.is_none());
+        assert!(d.device.is_none());
+        let saved = config::load_from(&f.config_path).unwrap();
+        assert_eq!(saved.active_profile().listeners.len(), MAX_LISTENERS);
+        assert!(saved.active_profile().listeners[2].device.is_none());
+
+        // A session still starts for the assigned listeners; unassigned
+        // cards are Idle with clear warnings instead of blocking the others.
+        f.engine.start().unwrap();
+        f.engine.tick();
+        let snapshot = f.engine.snapshot();
+        assert!(snapshot.session.running);
+        assert_eq!(snapshot.session.listeners.len(), 4);
+        assert_eq!(f.mock.loopbacks().len(), 2);
+        let c = snapshot
+            .session
+            .listeners
+            .iter()
+            .find(|l| l.id == "c")
+            .unwrap();
+        assert_eq!(c.status, ListenerStatus::Idle);
+        assert!(snapshot
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Listener C has no headphone assigned")));
+        assert!(!snapshot.all_listeners_active());
+        f.engine.stop().unwrap();
+        assert!(f.mock.loopbacks().is_empty());
+    }
+
+    #[test]
     fn add_and_remove_listeners_live_up_to_the_limit() {
         let tag = format!(
             "{}-{}",
