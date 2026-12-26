@@ -10,8 +10,10 @@
 //! - **Strict, small HTTP surface.** Only a handful of fixed routes exist, with
 //!   bounded request/header sizes and I/O timeouts. The per-listener page is
 //!   embedded (no external assets) and only calls same-origin JSON endpoints.
-//! - **Own controls only.** A token identifies one listener; there is no API
-//!   for changing devices, profiles, master volume or other listeners.
+//! - **Own controls only.** A token identifies one listener and can change
+//!   only that listener's volume, mute and delay. Pause/resume is the one
+//!   shared action (both phones operate the same playing media) and there is
+//!   no API for changing devices, profiles or master volume.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -28,6 +30,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::engine::Snapshot;
+use crate::media::MediaControl;
 use crate::model::MAX_DELAY_MS;
 use crate::worker::EngineCommand;
 
@@ -216,11 +219,15 @@ pub struct RemoteServer {
 impl RemoteServer {
     /// Start listening on an ephemeral port on all interfaces and advertise
     /// the machine's primary LAN IPv4 address in the links.
-    pub fn start(cmd_tx: Sender<EngineCommand>, snapshot: &Snapshot) -> Result<Self> {
+    pub fn start(
+        cmd_tx: Sender<EngineCommand>,
+        snapshot: &Snapshot,
+        media: Arc<dyn MediaControl>,
+    ) -> Result<Self> {
         let host = detect_lan_ipv4().context(
             "no Wi-Fi or Ethernet address found — connect this computer to the same network as the phone",
         )?;
-        Self::start_on(cmd_tx, snapshot, "0.0.0.0:0", &host.to_string())
+        Self::start_on(cmd_tx, snapshot, "0.0.0.0:0", &host.to_string(), media)
     }
 
     fn start_on(
@@ -228,6 +235,7 @@ impl RemoteServer {
         snapshot: &Snapshot,
         bind_addr: &str,
         host: &str,
+        media: Arc<dyn MediaControl>,
     ) -> Result<Self> {
         let shared = Arc::new(Mutex::new(Shared::from_snapshot(snapshot)?));
         let listener = TcpListener::bind(bind_addr)
@@ -240,8 +248,13 @@ impl RemoteServer {
             .context("could not read the remote address")?
             .port();
         let stop = Arc::new(AtomicBool::new(false));
-        let accept_thread =
-            spawn_accept_loop(listener, Arc::clone(&shared), Arc::clone(&stop), cmd_tx)?;
+        let accept_thread = spawn_accept_loop(
+            listener,
+            Arc::clone(&shared),
+            Arc::clone(&stop),
+            cmd_tx,
+            Arc::clone(&media),
+        )?;
         Ok(Self {
             host: host.to_string(),
             port,
@@ -293,6 +306,7 @@ fn spawn_accept_loop(
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
     cmd_tx: Sender<EngineCommand>,
+    media: Arc<dyn MediaControl>,
 ) -> Result<JoinHandle<()>> {
     let active = Arc::new(AtomicUsize::new(0));
     thread::Builder::new()
@@ -308,11 +322,12 @@ fn spawn_accept_loop(
                         active.fetch_add(1, Ordering::Relaxed);
                         let shared = Arc::clone(&shared);
                         let cmd_tx = cmd_tx.clone();
+                        let media = Arc::clone(&media);
                         let counter = Arc::clone(&active);
                         let spawned = thread::Builder::new()
                             .name("duet-remote-http".to_string())
                             .spawn(move || {
-                                let _ = handle_connection(stream, &shared, &cmd_tx);
+                                let _ = handle_connection(stream, &shared, &cmd_tx, media.as_ref());
                                 counter.fetch_sub(1, Ordering::Relaxed);
                             });
                         if spawned.is_err() {
@@ -520,6 +535,7 @@ fn reason_phrase(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
+        409 => "Conflict",
         411 => "Length Required",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
@@ -646,19 +662,25 @@ fn handle_connection(
     mut stream: TcpStream,
     shared: &Mutex<Shared>,
     cmd_tx: &Sender<EngineCommand>,
+    media: &dyn MediaControl,
 ) -> io::Result<()> {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_nodelay(true);
     let response = match read_request(&mut stream) {
-        Ok(Some(request)) => route(&request, shared, cmd_tx),
+        Ok(Some(request)) => route(&request, shared, cmd_tx, media),
         Ok(None) => return Ok(()),
         Err(status) => Response::error(status),
     };
     write_response(&mut stream, &response)
 }
 
-fn route(request: &Request, shared: &Mutex<Shared>, cmd_tx: &Sender<EngineCommand>) -> Response {
+fn route(
+    request: &Request,
+    shared: &Mutex<Shared>,
+    cmd_tx: &Sender<EngineCommand>,
+    media: &dyn MediaControl,
+) -> Response {
     let segments: Vec<&str> = request
         .path
         .split('/')
@@ -674,14 +696,15 @@ fn route(request: &Request, shared: &Mutex<Shared>, cmd_tx: &Sender<EngineComman
                 Response::error(404)
             }
         }
-        ("GET", ["api", token, "state"]) => match state_json(shared, token) {
+        ("GET", ["api", token, "state"]) => match state_json(shared, media, token) {
             Some(value) => Response::json(200, value),
             None => Response::error(404),
         },
         ("POST", ["api", token, "volume"]) => post_volume(request, shared, cmd_tx, token),
         ("POST", ["api", token, "mute"]) => post_mute(request, shared, cmd_tx, token),
         ("POST", ["api", token, "delay"]) => post_delay(request, shared, cmd_tx, token),
-        (_, ["api", _, "state" | "volume" | "mute" | "delay"]) | (_, ["r", _]) => {
+        ("POST", ["api", token, "pause"]) => post_pause(request, shared, media, token),
+        (_, ["api", _, "state" | "volume" | "mute" | "delay" | "pause"]) | (_, ["r", _]) => {
             Response::error(405)
         }
         _ => Response::error(404),
@@ -695,24 +718,41 @@ fn valid_token(shared: &Mutex<Shared>, token: &str) -> bool {
     lock(shared).id_for_token(token).is_some()
 }
 
-fn state_json(shared: &Mutex<Shared>, token: &str) -> Option<Value> {
-    let shared = lock(shared);
-    if token.is_empty() || token.len() > MAX_TOKEN_LEN {
-        return None;
-    }
-    let id = shared.id_for_token(token)?;
-    let listener = shared.state.listeners.get(id)?;
+fn state_json(shared: &Mutex<Shared>, media: &dyn MediaControl, token: &str) -> Option<Value> {
+    let fields = {
+        let shared = lock(shared);
+        if token.is_empty() || token.len() > MAX_TOKEN_LEN {
+            return None;
+        }
+        let id = shared.id_for_token(token)?;
+        let listener = shared.state.listeners.get(id)?;
+        (
+            shared.state.profile.clone(),
+            shared.state.running,
+            listener.name.clone(),
+            listener.volume,
+            listener.muted,
+            listener.delay_ms,
+            listener.status.clone(),
+            listener.active,
+        )
+    };
+    let (profile, running, name, volume, muted, delay_ms, status, active) = fields;
+    let playback = media.status();
     Some(json!({
         "app": "Duet",
-        "profile": shared.state.profile,
-        "running": shared.state.running,
-        "name": listener.name,
-        "volume": listener.volume,
-        "muted": listener.muted,
-        "delay_ms": listener.delay_ms,
+        "profile": profile,
+        "running": running,
+        "name": name,
+        "volume": volume,
+        "muted": muted,
+        "delay_ms": delay_ms,
         "delay_max_ms": MAX_DELAY_MS,
-        "status": listener.status,
-        "active": listener.active,
+        "status": status,
+        "active": active,
+        "can_pause": playback.can_pause,
+        "paused": playback.paused,
+        "player": playback.player,
     }))
 }
 
@@ -809,6 +849,31 @@ fn post_delay(
     )
 }
 
+fn post_pause(
+    request: &Request,
+    shared: &Mutex<Shared>,
+    media: &dyn MediaControl,
+    token: &str,
+) -> Response {
+    if authorized_id(shared, token).is_none() {
+        return Response::error(404);
+    }
+    if !request.is_json() {
+        return Response::error(415);
+    }
+    match media.toggle() {
+        Ok(status) => Response::json(
+            200,
+            json!({
+                "ok": true,
+                "paused": status.paused,
+                "player": status.player,
+            }),
+        ),
+        Err(_) => Response::json(409, json!({ "error": "no controllable media player" })),
+    }
+}
+
 fn authorized_id(shared: &Mutex<Shared>, token: &str) -> Option<String> {
     if token.is_empty() || token.len() > MAX_TOKEN_LEN {
         return None;
@@ -832,6 +897,7 @@ fn send_command(cmd_tx: &Sender<EngineCommand>, command: EngineCommand) -> Respo
 mod tests {
     use super::*;
     use crate::engine::{ListenerStatus, ListenerView, SessionView};
+    use crate::media::MediaStatus;
     use crate::model::{AppConfig, Listener};
     use std::io::Write;
     use std::net::SocketAddr;
@@ -886,16 +952,69 @@ mod tests {
         }
     }
 
-    fn test_server(running: bool) -> (RemoteServer, Receiver<EngineCommand>) {
+    /// Test double for media playback: flips pause state, counts attempts and
+    /// can simulate a missing/failing player.
+    struct FakeMedia {
+        status: Mutex<MediaStatus>,
+        attempts: AtomicUsize,
+        fail: AtomicBool,
+    }
+
+    impl FakeMedia {
+        fn playing(player: &str) -> Self {
+            Self {
+                status: Mutex::new(MediaStatus {
+                    can_pause: true,
+                    paused: false,
+                    player: Some(player.to_string()),
+                }),
+                attempts: AtomicUsize::new(0),
+                fail: AtomicBool::new(false),
+            }
+        }
+
+        fn attempts(&self) -> usize {
+            self.attempts.load(Ordering::SeqCst)
+        }
+    }
+
+    impl MediaControl for FakeMedia {
+        fn status(&self) -> MediaStatus {
+            self.status.lock().unwrap().clone()
+        }
+
+        fn toggle(&self) -> Result<MediaStatus> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(anyhow::anyhow!("simulated player failure"));
+            }
+            let mut status = self.status.lock().unwrap();
+            if !status.can_pause {
+                return Err(anyhow::anyhow!("no controllable media player"));
+            }
+            status.paused = !status.paused;
+            Ok(status.clone())
+        }
+    }
+
+    fn test_server_with(
+        running: bool,
+        media: Arc<dyn MediaControl>,
+    ) -> (RemoteServer, Receiver<EngineCommand>) {
         let (tx, rx) = mpsc::channel();
         let server = RemoteServer::start_on(
             tx,
             &test_snapshot(running, 70, 140),
             "127.0.0.1:0",
             "127.0.0.1",
+            media,
         )
         .unwrap();
         (server, rx)
+    }
+
+    fn test_server(running: bool) -> (RemoteServer, Receiver<EngineCommand>) {
+        test_server_with(running, Arc::new(FakeMedia::playing("mpv")))
     }
 
     fn http(
@@ -1001,6 +1120,9 @@ mod tests {
         assert_eq!(state["delay_max_ms"], MAX_DELAY_MS);
         assert_eq!(state["active"], true);
         assert_eq!(state["status"], "Active");
+        assert_eq!(state["can_pause"], true);
+        assert_eq!(state["paused"], false);
+        assert_eq!(state["player"], "mpv");
         let (_, _, body_b) = http(addr, "GET", &format!("/api/{token_b}/state"), None, b"");
         let state_b: Value = serde_json::from_str(&body_b).unwrap();
         assert_eq!(state_b["name"], "Sara");
@@ -1240,7 +1362,14 @@ mod tests {
         snapshot.profile.listeners[0].name = hostile.to_string();
         snapshot.session.listeners[0].name = hostile.to_string();
         let (tx, _rx) = mpsc::channel();
-        let server = RemoteServer::start_on(tx, &snapshot, "127.0.0.1:0", "127.0.0.1").unwrap();
+        let server = RemoteServer::start_on(
+            tx,
+            &snapshot,
+            "127.0.0.1:0",
+            "127.0.0.1",
+            Arc::new(FakeMedia::playing("mpv")),
+        )
+        .unwrap();
         let links = server.links();
         assert_eq!(links[0].listener_name, hostile);
         let token = links[0].url.rsplit('/').next().unwrap().to_string();
@@ -1293,6 +1422,128 @@ mod tests {
         for worker in workers {
             worker.join().unwrap();
         }
+    }
+
+    #[test]
+    fn pause_endpoint_toggles_the_shared_player_for_any_valid_listener_token() {
+        let media = Arc::new(FakeMedia::playing("VLC media player"));
+        let (server, rx) = test_server_with(true, media.clone());
+        let links = server.links();
+        let addr = server_addr(&links);
+        let token_a = links[0].url.rsplit('/').next().unwrap().to_string();
+        let token_b = links[1].url.rsplit('/').next().unwrap().to_string();
+
+        let (status, _, body) = http(addr, "GET", &format!("/api/{token_a}/state"), None, b"");
+        assert_eq!(status, 200);
+        let state: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(state["can_pause"], true);
+        assert_eq!(state["paused"], false);
+        assert_eq!(state["player"], "VLC media player");
+
+        // Listener A pauses...
+        let (status, head, body) = http(
+            addr,
+            "POST",
+            &format!("/api/{token_a}/pause"),
+            Some("application/json"),
+            b"{}",
+        );
+        assert_eq!(status, 200);
+        assert!(head.contains("application/json"));
+        let reply: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["paused"], true);
+        assert_eq!(reply["player"], "VLC media player");
+        assert_eq!(media.attempts(), 1);
+
+        let (_, _, body) = http(addr, "GET", &format!("/api/{token_b}/state"), None, b"");
+        let state: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(state["paused"], true);
+
+        // ...and listener B resumes the same shared playback.
+        let (status, _, body) = http(
+            addr,
+            "POST",
+            &format!("/api/{token_b}/pause"),
+            Some("application/json; charset=utf-8"),
+            b"{}",
+        );
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(reply["paused"], false);
+        assert_eq!(media.attempts(), 2);
+
+        // Pause never reaches the audio engine's command queue.
+        assert!(rx.try_recv().is_err());
+
+        // Rejected requests do not touch the player.
+        for (expected, method, path, content_type) in [
+            (
+                404,
+                "POST",
+                "/api/nope/pause".to_string(),
+                Some("application/json"),
+            ),
+            (405, "GET", format!("/api/{token_a}/pause"), None),
+            (415, "POST", format!("/api/{token_a}/pause"), None),
+            (
+                415,
+                "POST",
+                format!("/api/{token_a}/pause"),
+                Some("application/x-www-form-urlencoded"),
+            ),
+        ] {
+            let (status, _, _) = http(addr, method, &path, content_type, b"{}");
+            assert_eq!(status, expected, "{method} {path}");
+        }
+        assert_eq!(media.attempts(), 2);
+
+        // A player that refuses or vanished yields 409 and leaves state alone.
+        media.fail.store(true, Ordering::SeqCst);
+        let (status, _, body) = http(
+            addr,
+            "POST",
+            &format!("/api/{token_a}/pause"),
+            Some("application/json"),
+            b"{}",
+        );
+        assert_eq!(status, 409);
+        let reply: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(reply["error"], "no controllable media player");
+        assert_eq!(media.attempts(), 3);
+        let (_, _, body) = http(addr, "GET", &format!("/api/{token_a}/state"), None, b"");
+        let state: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(state["paused"], false);
+    }
+
+    #[test]
+    fn state_reports_no_pause_control_when_no_player_is_available() {
+        let media = Arc::new(FakeMedia {
+            status: Mutex::new(MediaStatus::default()),
+            attempts: AtomicUsize::new(0),
+            fail: AtomicBool::new(false),
+        });
+        let (server, _rx) = test_server_with(false, media.clone());
+        let links = server.links();
+        let addr = server_addr(&links);
+        let token = links[0].url.rsplit('/').next().unwrap().to_string();
+
+        let (status, _, body) = http(addr, "GET", &format!("/api/{token}/state"), None, b"");
+        assert_eq!(status, 200);
+        let state: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(state["can_pause"], false);
+        assert_eq!(state["paused"], false);
+        assert!(state["player"].is_null());
+
+        let (status, _, _) = http(
+            addr,
+            "POST",
+            &format!("/api/{token}/pause"),
+            Some("application/json"),
+            b"{}",
+        );
+        assert_eq!(status, 409);
+        assert_eq!(media.attempts(), 1);
     }
 
     #[test]

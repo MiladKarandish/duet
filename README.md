@@ -38,8 +38,9 @@ a calm GTK4 / libadwaita interface.
   saved in the profile and apply to new streams automatically.
 - **Phone remote** — **Phone Remote…** in the menu shows a private QR code for
   each listener. They scan it with a phone on the same Wi‑Fi (no app to
-  install) to control their own volume, mute and sync delay. Off by default;
-  fresh links are generated every time it is switched on.
+  install) to control their own volume, mute and sync delay, and to pause or
+  resume the movie together. Off by default; fresh links are generated every
+  time it is switched on.
 - **Auto-reconnect** — if a headset drops and comes back, its path is restored
   with the saved volume and delay. If the Duet output vanishes (PipeWire
   restart), the session rebuilds itself.
@@ -201,21 +202,32 @@ is needed.
    controls for **Volume**, **Mute** and **Sync delay** (slider plus ±5 ms
    buttons). Changes apply immediately; if Movie Night is not running, they are
    saved in the profile for the next start.
-4. Turn the switch off, or quit Duet, to stop the server and revoke every link.
+4. A **Playback** card at the top has a **Pause / Resume** button and shows
+   which player it found. Pause is shared: either phone pauses or resumes the
+   same movie for both listeners. Duet controls a movie launched from its
+   **Lip Sync… → Open movie in mpv…** directly over mpv's private IPC socket;
+   for other players it uses MPRIS (VLC, Firefox, Chrome/Chromium, Spotify,
+   …). If no controllable player is playing or paused, the button is disabled
+   and says so.
+5. Turn the switch off, or quit Duet, to stop the server and revoke every link.
 
 How it works: the remote is a small HTTP server inside Duet that only starts
 when you switch it on. It binds an ephemeral port on this computer, serves an
-embedded mobile page (no external assets), and talks only to the engine's
-command queue. Each listener's link carries a fresh random 128-bit token made
-when you enable the remote; tokens are replaced on every enable and never
+embedded mobile page (no external assets), and talks to the engine's command
+queue for per-listener volume/mute/delay and to the active media player for
+shared pause/resume. Each listener's link carries a fresh random 128-bit token
+made when you enable the remote; tokens are replaced on every enable and never
 written to disk. Because the port and tokens are new each time, phone links
-change every time you switch the remote off and on again — just re-scan. The phone must be on the same Wi‑Fi/Ethernet network and the
-router must allow devices to talk to each other (guest networks / AP isolation
-can block this). Links use plain HTTP on your local network, so treat them as
-private to that network and only enable the remote on networks you trust.
+change every time you switch the remote off and on again — just re-scan. The
+phone must be on the same Wi‑Fi/Ethernet network and the router must allow
+devices to talk to each other (guest networks / AP isolation can block this).
+Links use plain HTTP on your local network, so treat them as private to that
+network and only enable the remote on networks you trust.
 
 <p align="center">
-  <img src="screenshots/remote.png" alt="Duet Phone Remote dialog with a QR code per listener" width="560">
+  <img src="screenshots/remote.png" alt="Duet Phone Remote dialog with a QR code per listener" width="540">
+  <br>
+  <img src="screenshots/remote-phone.png" alt="Phone page with Playback pause, Volume and Sync delay controls" width="250">
 </p>
 
 ## Keyboard shortcuts
@@ -329,6 +341,7 @@ src/config.rs         load/save + paths
 src/runtime.rs        session record for crash recovery / `duet stop`
 src/bluez.rs          reads reported Bluetooth transport latency via busctl
 src/qr.rs             self-contained QR encoder for phone-remote links
+src/media.rs          shared pause/resume: Duet-launched mpv IPC + MPRIS
 src/remote.rs         opt-in LAN phone remote: token HTTP server + JSON API
 src/remote/app.html   embedded mobile control page (no external assets)
 src/audio/parse.rs    pure parsers for pactl output (fixtures in tests)

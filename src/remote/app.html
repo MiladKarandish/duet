@@ -40,6 +40,7 @@
   }
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+[hidden] { display: none !important; }
 html, body { margin: 0; padding: 0; }
 body {
   background: var(--bg);
@@ -140,7 +141,24 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #mute { flex: 1; }
 #mute.on { background: rgba(53, 132, 228, 0.18); color: var(--accent); }
 .delay-actions button { flex: 1; background: var(--accent); color: var(--accent-ink); min-height: 48px; font-size: 15px; }
+.label { font-size: 14px; font-weight: 700; letter-spacing: 0.01em; }
+.player { font-size: 12.5px; font-weight: 650; color: var(--muted); max-width: 62%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+button.primary {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 52px;
+  font-size: 15.5px;
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+button.primary .icon { width: 20px; height: 20px; fill: currentColor; flex: none; }
+button.primary:disabled { opacity: 0.42; cursor: default; }
+button.primary:disabled:active { transform: none; }
 .hint { margin: 10px 0 0; font-size: 12.5px; color: var(--muted); }
+.hint.error { color: var(--err); font-weight: 600; }
 .foot { text-align: center; color: var(--muted); font-size: 12px; margin: 20px auto 0; max-width: 340px; text-wrap: balance; }
 @media (prefers-reduced-motion: reduce) { button { transition: none; } }
 </style>
@@ -165,6 +183,19 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     <div class="note" id="offline-note" hidden>
       A session isn't running right now. Changes are saved in your profile and apply the next time it starts.
     </div>
+  </section>
+
+  <section class="card playback-card" aria-labelledby="playback-label">
+    <div class="row">
+      <span class="label" id="playback-label">Playback</span>
+      <span id="player" class="player">—</span>
+    </div>
+    <button id="pause" class="primary" type="button" disabled aria-label="Pause playback" aria-pressed="false">
+      <svg id="icon-pause" class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1.2"/><rect x="14" y="5" width="4" height="14" rx="1.2"/></svg>
+      <svg id="icon-play" class="icon" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M8 5.4v13.2a1 1 0 0 0 1.52.85l10.4-6.6a1 1 0 0 0 0-1.7L9.52 4.55A1 1 0 0 0 8 5.4z"/></svg>
+      <span id="pause-text">Pause</span>
+    </button>
+    <p id="pause-note" class="hint">Open a movie in mpv, VLC, Firefox or Chrome to pause and resume from here.</p>
   </section>
 
   <section class="card" aria-labelledby="volume-label">
@@ -214,7 +245,13 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     offlineNote: $('offline-note'),
     net: $('net'),
     delayMinus: $('delay-minus'),
-    delayPlus: $('delay-plus')
+    delayPlus: $('delay-plus'),
+    pause: $('pause'),
+    pauseText: $('pause-text'),
+    pauseNote: $('pause-note'),
+    player: $('player'),
+    iconPause: $('icon-pause'),
+    iconPlay: $('icon-play')
   };
 
   let state = null;
@@ -227,6 +264,9 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   let pendingDelayAt = 0;
   let pendingMute = null;
   let pendingMuteAt = 0;
+  let pendingPause = null;
+  let pendingPauseAt = 0;
+  let pauseMessage = '';
   let volumeTimer = null;
   let volumeQueued = null;
   let delayTimer = null;
@@ -246,12 +286,26 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     el.mute.setAttribute('aria-pressed', muted ? 'true' : 'false');
     el.mute.classList.toggle('on', muted);
 
+    const canPause = state ? !!state.can_pause : false;
+    const paused = pendingPause !== null ? pendingPause : (state ? !!state.paused : false);
+    el.pause.disabled = !canPause || pendingPause !== null;
+    el.pauseText.textContent = paused ? 'Resume' : 'Pause';
+    el.pause.setAttribute('aria-label', paused ? 'Resume playback' : 'Pause playback');
+    el.pause.setAttribute('aria-pressed', paused ? 'true' : 'false');
+    el.iconPause.hidden = paused;
+    el.iconPlay.hidden = !paused;
+
     if (state) {
       el.name.textContent = state.name || 'Listener';
       el.profile.textContent = state.profile || 'Duet';
       el.status.textContent = state.running ? (state.status || 'Ready') : ((state.profile || 'Movie Night') + ' is off');
       el.status.dataset.active = (state.running && state.active) ? 'true' : 'false';
       el.offlineNote.hidden = !!state.running;
+      el.player.textContent = state.player || (state.can_pause ? 'Media player' : 'No player');
+      const pauseNote = pauseMessage || (!state.can_pause ? 'Open a movie in mpv, VLC, Firefox or Chrome to pause and resume from here.' : '');
+      el.pauseNote.textContent = pauseNote;
+      el.pauseNote.hidden = !pauseNote;
+      el.pauseNote.classList.toggle('error', !!pauseMessage);
       const max = Number(state.delay_max_ms) || 600;
       if (max !== delayMax) {
         delayMax = max;
@@ -383,6 +437,27 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     draw();
     send('/mute', { muted: next });
   });
+  el.pause.addEventListener('click', () => {
+    if (!state || !state.can_pause || pendingPause !== null) return;
+    const next = !state.paused;
+    pendingPause = next;
+    pendingPauseAt = performance.now();
+    pauseMessage = '';
+    draw();
+    post('/pause', {}).then((reply) => {
+      if (state && typeof reply.paused === 'boolean') {
+        state.paused = reply.paused;
+        state.can_pause = true;
+        if (typeof reply.player === 'string') state.player = reply.player;
+      }
+      pendingPause = null;
+      draw();
+    }).catch(() => {
+      pendingPause = null;
+      pauseMessage = 'Could not reach the media player. Try again.';
+      draw();
+    });
+  });
 
   async function poll() {
     try {
@@ -390,9 +465,11 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
       if (!response.ok) throw new Error('HTTP ' + response.status);
       state = await response.json();
       const now = performance.now();
+      if (!state.can_pause) pauseMessage = '';
       if (pendingVolume !== null && (state.volume === pendingVolume || now - pendingVolumeAt > 2000)) pendingVolume = null;
       if (pendingDelay !== null && (state.delay_ms === pendingDelay || now - pendingDelayAt > 2000)) pendingDelay = null;
       if (pendingMute !== null && (state.muted === pendingMute || now - pendingMuteAt > 2000)) pendingMute = null;
+      if (pendingPause !== null && (!!state.paused === pendingPause || now - pendingPauseAt > 2000)) pendingPause = null;
       setNet('Connected', 'ok');
       draw();
     } catch (_err) {

@@ -228,6 +228,7 @@ src/
   runtime.rs         session record for crash recovery and `duet stop`
   bluez.rs           BlueZ transport latency reader (busctl JSON) + fallbacks
   qr.rs              dependency-free QR encoder (version 5-M) for remote links
+  media.rs           shared pause/resume: Duet-launched mpv IPC + MPRIS (busctl)
   remote.rs          opt-in LAN phone remote: token HTTP server, JSON API
   remote/app.html    embedded mobile control page (no external assets)
   demo.rs            two simulated headphones for `duet --demo`
@@ -364,16 +365,20 @@ Life Note 3i path compensates for the LDAC headset arriving later.
       new streams of excluded apps are kept out during start/reconcile, and the
       exclusion list is persisted in `Profile.excluded_apps`
 - [x] Phone remote: **Phone Remote…** dialog with opt-in on/off switch and a
-      QR code + copyable link per listener. Embedded mobile page controls only
-      that listener's volume, mute and sync delay. Local HTTP server binds an
-      ephemeral port only while enabled; fresh 128-bit tokens per enable are
-      kept in memory, rotate when re-enabled, and are revoked when a listener
-      is removed or the remote is switched off / Duet quits. Request limits:
-      1 KiB body, 8 KiB headers, 5 s total receive deadline, JSON-only POSTs,
-      per-connection timeouts, connection cap, strict CSP/no-store headers.
-      Works behind VPNs: LAN IPv4 detection prefers the physical adapter over
-      tun/bridge/docker interfaces. No new crate dependencies (QR encoder is in
-      `src/qr.rs`).
+      QR code + copyable link per listener. Embedded mobile page controls
+      that listener's volume, mute and sync delay, plus a shared **Pause /
+      Resume** button for the playing media. Pause uses Duet-launched mpv's
+      private IPC socket first, then MPRIS players via `busctl --user` (VLC,
+      Firefox, Chrome/Chromium, Spotify, …); player state is cached briefly
+      and the button disables itself when no controllable player exists.
+      Local HTTP server binds an ephemeral port only while enabled; fresh
+      128-bit tokens per enable are kept in memory, rotate when re-enabled,
+      and are revoked when a listener is removed or the remote is switched
+      off / Duet quits. Request limits: 1 KiB body, 8 KiB headers, 5 s total
+      receive deadline, JSON-only POSTs, per-connection timeouts, connection
+      cap, strict CSP/no-store headers. Works behind VPNs: LAN IPv4 detection
+      prefers the physical adapter over tun/bridge/docker interfaces. No new
+      crate dependencies (QR encoder is in `src/qr.rs`).
 - [ ] Per-listener parametric EQ — considered and intentionally skipped;
       generic EQ apps already cover it. Focus stays on Duet-specific features.
 - [ ] Tray icon, systemd user service, desktop-global shortcuts (in-app
@@ -392,6 +397,15 @@ drove volume 70→42, mute on/off and sync delay 0→30 ms through the HTTP API,
 confirmed the loopback restarted with `--delay=0.030`, and confirmed the state
 round-trip. The mobile page was then exercised in headless Chrome at phone
 size (buttons, mute and slider update the live engine; visuals checked).
+
+Pause/resume was verified separately: a temporary MPRIS `Playing` player on
+the session bus was discovered as `Fake Cinema Player`, paused and resumed by
+both listener tokens, and disappeared cleanly (button disabled, POST → 409)
+when killed; a real idle `mpv --input-ipc-server=…` was discovered as `mpv`
+and the API toggled its actual `pause` property (`false` ↔ `true`). The phone
+page was driven in headless Chrome through Pause → Resume and the player-exit
+case. Added 5 unit tests (mpv IPC fake socket, MPRIS JSON fixtures, name
+cleanup, pause endpoint scoping/errors, no-player state); 90 tests total.
 
 ## 9. Testing & verification
 
