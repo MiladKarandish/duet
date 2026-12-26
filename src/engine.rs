@@ -1049,12 +1049,27 @@ fn reconcile_listener(
             {
                 apply_stream_settings(backend, listener, state, stream.index)?;
             }
-            state.just_restarted = false;
-            state.restarted_at = None;
-            state.status = Some(ListenerStatus::Active {
-                stream_index: stream.index,
-            });
-            Ok(())
+            // The capture side must feed from the Duet mix monitor. If it was
+            // linked to another source, self-heal by recreating the loopback.
+            if backend.loopback_capture_linked(&loopback, MIX_SINK_NAME)? {
+                state.just_restarted = false;
+                state.restarted_at = None;
+                state.status = Some(ListenerStatus::Active {
+                    stream_index: stream.index,
+                });
+                Ok(())
+            } else {
+                let settled = state
+                    .restarted_at
+                    .map(|t| t.elapsed().as_millis() < 1500)
+                    .unwrap_or(false);
+                if state.just_restarted && settled {
+                    state.status = Some(ListenerStatus::Connecting);
+                    Ok(())
+                } else {
+                    spawn_and_finish(backend, listener, state, device_name)
+                }
+            }
         }
         Some(_wrong_sink) => {
             // Stream exists but is not on the intended sink. Give a freshly
@@ -1127,7 +1142,8 @@ fn spawn_and_finish(
     device_name: &str,
 ) -> Result<()> {
     spawn_listener(backend, listener, state, device_name)?;
-    let expected = format!("output.{}", listener.loopback_name());
+    let loopback = listener.loopback_name();
+    let expected = format!("output.{loopback}");
     let deadline = Instant::now() + std::time::Duration::from_millis(400);
     loop {
         if let Ok(streams) = backend.list_streams() {
@@ -1135,14 +1151,27 @@ fn spawn_and_finish(
                 stream.node_name.as_deref() == Some(expected.as_str())
                     && stream.sink_name.as_deref() == Some(device_name)
             }) {
-                if apply_stream_settings(backend, listener, state, stream.index).is_ok() {
+                let settings_current = state.applied_stream_index == Some(stream.index)
+                    && state.applied_volume == Some(listener.volume)
+                    && state.applied_muted == Some(listener.muted);
+                if !settings_current
+                    && apply_stream_settings(backend, listener, state, stream.index).is_err()
+                {
+                    return Ok(());
+                }
+                // Only report Active once the capture side is really fed by the
+                // Duet mix monitor (not by some other/default source).
+                if backend
+                    .loopback_capture_linked(&loopback, MIX_SINK_NAME)
+                    .unwrap_or(false)
+                {
                     state.just_restarted = false;
                     state.restarted_at = None;
                     state.status = Some(ListenerStatus::Active {
                         stream_index: stream.index,
                     });
+                    return Ok(());
                 }
-                return Ok(());
             }
         }
         if Instant::now() >= deadline {
@@ -1793,6 +1822,32 @@ mod tests {
         assert!(id.len() <= 64);
         f.engine.rename_profile(&id, "  ");
         assert_eq!(f.engine.snapshot().profile.name.chars().count(), 64);
+    }
+
+    #[test]
+    fn mislinked_capture_is_detected_and_repaired() {
+        let mut f = fixture();
+        f.engine.start().unwrap();
+        f.engine.tick();
+        let before = f.mock.duet_stream("duet_a").unwrap();
+        assert!(f.mock.loopback_capture_linked("duet_a"));
+
+        // Simulate the loopback capture stream being linked to the wrong
+        // source (the original "no sound in either headphone" failure).
+        f.mock.break_loopback_capture("duet_a");
+        assert!(!f.mock.loopback_capture_linked("duet_a"));
+
+        f.engine.tick();
+        let snap = f.engine.snapshot();
+        let a = snap.session.listeners.iter().find(|l| l.id == "a").unwrap();
+        assert!(a.status.is_active(), "{:?}", a.status);
+        let after = f.mock.duet_stream("duet_a").unwrap();
+        assert_ne!(
+            after.index, before.index,
+            "a mislinked loopback must be recreated instead of reported Active"
+        );
+        assert!(f.mock.loopback_capture_linked("duet_a"));
+        assert_eq!(after.volume, Some(70), "volume must be re-applied");
     }
 
     #[test]

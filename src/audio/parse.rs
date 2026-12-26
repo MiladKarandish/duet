@@ -318,6 +318,45 @@ pub fn sink_volume_percent(sinks_text: &str, sink_name: &str) -> Option<u8> {
     })
 }
 
+/// Parse the text output of `pw-link -l` into directed port links
+/// (`source_port -> destination_port`). Both directions printed by pw-link
+/// are normalised into the same orientation.
+pub fn parse_pw_link_list(text: &str) -> Vec<(String, String)> {
+    let mut edges = Vec::new();
+    let mut current: Option<String> = None;
+    for raw in text.lines() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        if !raw.starts_with(' ') && !raw.starts_with('\t') {
+            current = Some(raw.trim().to_string());
+            continue;
+        }
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("|<-") {
+            if let (Some(destination), source) = (current.as_ref(), rest.trim()) {
+                if !source.is_empty() {
+                    edges.push((source.to_string(), destination.clone()));
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("|->") {
+            if let (Some(source), destination) = (current.as_ref(), rest.trim()) {
+                if !destination.is_empty() {
+                    edges.push((source.clone(), destination.to_string()));
+                }
+            }
+        }
+    }
+    edges
+}
+
+/// True when `edges` contains the directed link `from -> to`.
+pub fn has_link(edges: &[(String, String)], from: &str, to: &str) -> bool {
+    edges
+        .iter()
+        .any(|(source, dest)| source == from && dest == to)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,6 +575,29 @@ Sink Input #240
         assert_eq!(sink_volume_percent(SINKS, "missing"), None);
         assert_eq!(sink_volume_percent("", "anything"), None);
         assert_eq!(parse_volume_percent("\tVolume: weird"), None);
+    }
+
+    #[test]
+    fn parses_pw_link_list_in_both_directions() {
+        let text = "probe_mix:monitor_FL\n  |-> input.probevol:input_FL\ninput.probevol:input_FL\n  |<- probe_mix:monitor_FL\noutput.probevol:output_FL\n  |-> probe_out:playback_FL\nprobe_out:playback_FL\n  |<- output.probevol:output_FL\n";
+        let edges = parse_pw_link_list(text);
+        assert!(has_link(
+            &edges,
+            "probe_mix:monitor_FL",
+            "input.probevol:input_FL"
+        ));
+        assert!(has_link(
+            &edges,
+            "output.probevol:output_FL",
+            "probe_out:playback_FL"
+        ));
+        assert!(!has_link(
+            &edges,
+            "input.probevol:input_FL",
+            "probe_mix:monitor_FL"
+        ));
+        assert!(parse_pw_link_list("").is_empty());
+        assert!(parse_pw_link_list("orphan\n  |-> \n  |<- \n").is_empty());
     }
 
     #[test]

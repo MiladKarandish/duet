@@ -85,6 +85,9 @@ pub trait AudioBackend: Send {
     fn start_loopback(&mut self, spec: &LoopbackSpec) -> Result<()>;
     fn stop_loopback(&mut self, name: &str) -> Result<()>;
     fn loopback_process_alive(&mut self, name: &str) -> bool;
+    /// True when both channels of the loopback's capture stream are linked
+    /// to the monitor ports of `mix_sink`.
+    fn loopback_capture_linked(&mut self, loopback_name: &str, mix_sink: &str) -> Result<bool>;
 
     fn set_stream_volume(&mut self, stream_index: u32, volume: u8) -> Result<()>;
     fn set_stream_mute(&mut self, stream_index: u32, muted: bool) -> Result<()>;

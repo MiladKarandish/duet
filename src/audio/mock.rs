@@ -32,6 +32,9 @@ pub struct MockState {
     pub mix_volume: Option<u8>,
     pub streams: Vec<MockStream>,
     pub loopbacks: HashMap<String, LoopbackSpec>,
+    /// Loopbacks whose capture side was deliberately linked to the wrong
+    /// source (simulates the broken-monitor-link failure mode).
+    pub capture_unlinked: std::collections::HashSet<String>,
     pub played_files: Vec<PathBuf>,
     next_stream_index: u32,
 }
@@ -100,6 +103,19 @@ impl MockHandle {
     /// Simulate the user picking another output as default in the desktop.
     pub fn set_default_sink_external(&self, sink: &str) {
         self.with_mut(|s| s.default_sink = Some(sink.to_string()));
+    }
+
+    /// Simulate the loopback capture side being linked to the wrong source.
+    pub fn break_loopback_capture(&self, loopback_name: &str) {
+        self.with_mut(|s| {
+            s.capture_unlinked.insert(loopback_name.to_string());
+        });
+    }
+
+    pub fn loopback_capture_linked(&self, loopback_name: &str) -> bool {
+        self.with(|s| {
+            s.loopbacks.contains_key(loopback_name) && !s.capture_unlinked.contains(loopback_name)
+        })
     }
 
     pub fn played_files(&self) -> Vec<PathBuf> {
@@ -266,6 +282,7 @@ impl AudioBackend for MockBackend {
             volume: Some(100),
             muted: false,
         });
+        state.capture_unlinked.remove(&spec.name);
         state.loopbacks.insert(spec.name.clone(), spec.clone());
         Ok(())
     }
@@ -273,6 +290,7 @@ impl AudioBackend for MockBackend {
     fn stop_loopback(&mut self, name: &str) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         state.loopbacks.remove(name);
+        state.capture_unlinked.remove(name);
         let node_name = format!("output.{name}");
         state
             .streams
@@ -282,6 +300,12 @@ impl AudioBackend for MockBackend {
 
     fn loopback_process_alive(&mut self, name: &str) -> bool {
         self.state.lock().unwrap().loopbacks.contains_key(name)
+    }
+
+    fn loopback_capture_linked(&mut self, loopback_name: &str, _mix_sink: &str) -> Result<bool> {
+        let state = self.state.lock().unwrap();
+        Ok(state.loopbacks.contains_key(loopback_name)
+            && !state.capture_unlinked.contains(loopback_name))
     }
 
     fn set_stream_volume(&mut self, stream_index: u32, volume: u8) -> Result<()> {

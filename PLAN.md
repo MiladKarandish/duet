@@ -302,6 +302,21 @@ The engine logic for two paths is also covered by the mock suite; wired
 outputs, Bluetooth/wired mixes and disconnect/reconnect were verified in
 earlier runs.
 
+**Live-validation bug fixed (v0.1).** On the first real two-headphone session
+there was no sound: `pw-loopback --capture=duet_mix.monitor` silently links the
+capture stream to the *default source* (Space One's monitor) unless
+`stream.capture.sink=true` is set, so the loopbacks never received the Duet
+mix. The backend now passes
+`--capture=duet_mix --capture-props={"stream.capture.sink":true}`, and the
+engine verifies both capture links (mix monitor → `input.duet_*`) through
+`pw-link -l`; a wrong or missing link is treated as unhealthy and the loopback
+is recreated instead of being reported Active. The live path was confirmed by
+recording both headphone sink monitors while a tone played through
+`duet_mix`. On the same machine, the Life Note 3i's AAC profile was silent /
+not streaming while the Space One ran LDAC; switching it to A2DP SBC (the
+known-stable combination) resolved it, and a 150 ms delay on the faster
+Life Note 3i path compensates for the LDAC headset arriving later.
+
 ### Phase 3 — Sync assistant (v0.2) — next
 - [ ] Lip-sync calibration dialog (flash & click, measured latency)
 - [ ] mpv launch helper / copyable `--audio-delay` command; VLC instructions

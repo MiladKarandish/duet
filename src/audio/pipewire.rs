@@ -360,10 +360,13 @@ impl AudioBackend for PipeWireBackend {
     fn start_loopback(&mut self, spec: &LoopbackSpec) -> Result<()> {
         self.stop_loopback(&spec.name)?;
         // `--option=value` forms keep values that begin with `-` from being
-        // mistaken for another option.
+        // mistaken for another option. `stream.capture.sink=true` is essential:
+        // without it PipeWire does not treat the target as a sink monitor and
+        // silently links the capture stream to the default source instead.
         let mut cmd = Command::new("pw-loopback");
         cmd.arg(format!("--name={}", spec.name))
-            .arg(format!("--capture={}", spec.capture_target()))
+            .arg(format!("--capture={}", spec.source_sink))
+            .arg("--capture-props={\"stream.capture.sink\":true}")
             .arg(format!("--playback={}", spec.target_sink));
         if spec.delay_ms > 0 {
             cmd.arg(format!("--delay={:.3}", spec.delay_ms as f64 / 1000.0));
@@ -377,6 +380,21 @@ impl AudioBackend for PipeWireBackend {
             .context("could not start `pw-loopback` (is PipeWire installed?)")?;
         self.loopbacks.insert(spec.name.clone(), child);
         Ok(())
+    }
+
+    fn loopback_capture_linked(&mut self, loopback_name: &str, mix_sink: &str) -> Result<bool> {
+        let listing = run(Command::new("pw-link").arg("-l"), "pw-link -l")?;
+        let edges = parse::parse_pw_link_list(&listing);
+        let input = format!("input.{loopback_name}");
+        Ok(parse::has_link(
+            &edges,
+            &format!("{mix_sink}:monitor_FL"),
+            &format!("{input}:input_FL"),
+        ) && parse::has_link(
+            &edges,
+            &format!("{mix_sink}:monitor_FR"),
+            &format!("{input}:input_FR"),
+        ))
     }
 
     fn stop_loopback(&mut self, name: &str) -> Result<()> {
