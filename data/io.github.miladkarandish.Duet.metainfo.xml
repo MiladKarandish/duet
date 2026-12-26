@@ -22,7 +22,9 @@
   <launchable type="desktop-id">io.github.miladkarandish.Duet.desktop</launchable>
   <url type="homepage">https://github.com/MiladKarandish/duet</url>
   <url type="bugtracker">https://github.com/MiladKarandish/duet/issues</url>
-  <developer_name>Milad Karandish</developer_name>
+  <developer id="github.com.miladkarandish">
+    <name>Milad Karandish</name>
+  </developer>
   <content_rating type="oars-1.1"/>
   <categories>
     <category>AudioVideo</category>

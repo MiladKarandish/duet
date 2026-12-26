@@ -204,7 +204,6 @@ duet --demo              # GUI with two simulated headphones (no audio touched)
 duet start [--headless]  # GUI that starts immediately, or foreground daemon
 duet devices             # list outputs (codec/profile/rate/state)
 duet status              # what is playing where; listeners; delays; health
-duet start [--headless]  # start session (foreground daemon; Ctrl+C = clean stop)
 duet stop                # stop a running session / clean stale Duet state
 duet doctor              # environment & quality checks
 duet tone                # play the sync test tone once
@@ -254,7 +253,8 @@ Dependencies kept lean and deliberate: `serde`, `serde_json`, `clap`,
       loopbacks with `--delay`, per-stream volume/mute, default sink, adoption
       and hand-back of playing streams, stale cleanup, owner-aware `duet stop`
 - [x] `SessionEngine`: start/stop, per-listener reconcile, delay updates,
-      health/reconnect, PipeWire-restart recovery, profile switching while live
+      health/reconnect, PipeWire-restart recovery, profile switching while live,
+      follows external master-volume changes (media keys) without fighting them
 - [x] Auto-assign connected Bluetooth outputs on a fresh profile at first start
       (wired outputs are never auto-picked, to avoid starting on speakers)
 - [x] Test tone generator + `pw-play`

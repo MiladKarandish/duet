@@ -11,7 +11,13 @@ echo "Building Duet (release)…"
 cargo build --release
 
 install -Dm755 target/release/duet "$PREFIX/bin/duet"
-install -Dm644 "data/$APP_ID.desktop" "$PREFIX/share/applications/$APP_ID.desktop"
+# Point the launcher at the installed binary explicitly: some desktop sessions
+# do not include ~/.local/bin in the PATH they hand to applications.
+install -d "$PREFIX/share/applications"
+awk -v exe="$PREFIX/bin/duet" '{
+  if ($0 == "Exec=duet") print "Exec=" exe; else print
+}' "data/$APP_ID.desktop" > "$PREFIX/share/applications/$APP_ID.desktop"
+chmod 644 "$PREFIX/share/applications/$APP_ID.desktop"
 install -Dm644 "data/$APP_ID.svg" "$PREFIX/share/icons/hicolor/scalable/apps/$APP_ID.svg"
 install -Dm644 "data/$APP_ID.metainfo.xml" "$PREFIX/share/metainfo/$APP_ID.metainfo.xml"
 

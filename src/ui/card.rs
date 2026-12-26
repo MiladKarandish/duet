@@ -124,6 +124,9 @@ impl ListenerCard {
         status_label.set_halign(gtk::Align::End);
         status_label.set_valign(gtk::Align::Center);
         status_label.set_xalign(1.0);
+        status_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        status_label.set_max_width_chars(24);
+        status_label.set_width_chars(6);
 
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         header.append(&avatar);
@@ -472,6 +475,7 @@ impl ListenerCard {
         if self.status_label.text() != text {
             self.status_label.set_text(text);
         }
+        self.status_label.set_tooltip_text(Some(text));
         for old in [
             "duet-status-ok",
             "duet-status-warn",

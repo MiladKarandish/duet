@@ -9,8 +9,8 @@ use crate::model::{AppConfig, CONFIG_VERSION};
 
 /// `~/.config/duet` (or `$XDG_CONFIG_HOME/duet`).
 pub fn config_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(dir).join("duet")
+    if let Some(dir) = xdg_dir("XDG_CONFIG_HOME") {
+        dir.join("duet")
     } else {
         home_dir().join(".config").join("duet")
     }
@@ -23,8 +23,8 @@ pub fn config_path() -> PathBuf {
 /// Per-user runtime directory (fell back to a temp directory when
 /// `XDG_RUNTIME_DIR` is not available).
 pub fn runtime_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        PathBuf::from(dir).join("duet")
+    if let Some(dir) = xdg_dir("XDG_RUNTIME_DIR") {
+        dir.join("duet")
     } else {
         std::env::temp_dir().join(format!("duet-{}", unsafe { libc::getuid() }))
     }
@@ -32,11 +32,19 @@ pub fn runtime_dir() -> PathBuf {
 
 /// `~/.cache/duet` (or `$XDG_CACHE_HOME/duet`).
 pub fn cache_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(dir).join("duet")
+    if let Some(dir) = xdg_dir("XDG_CACHE_HOME") {
+        dir.join("duet")
     } else {
         home_dir().join(".cache").join("duet")
     }
+}
+
+/// An XDG base directory variable, ignoring empty or relative values as the
+/// XDG Base Directory specification requires.
+fn xdg_dir(variable: &str) -> Option<PathBuf> {
+    let value = std::env::var_os(variable)?;
+    let path = PathBuf::from(value);
+    path.is_absolute().then_some(path)
 }
 
 fn home_dir() -> PathBuf {

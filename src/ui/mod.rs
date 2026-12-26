@@ -275,6 +275,17 @@ fn hero_text(snapshot: &Snapshot) -> (String, String) {
                 "The session is running and will connect it automatically when it is back."
                     .to_string(),
             )
+        } else if snapshot
+            .session
+            .listeners
+            .iter()
+            .any(|l| matches!(l.status, ListenerStatus::Idle))
+        {
+            (
+                "Waiting for a headphone…".to_string(),
+                "Assign the missing headphone on the card below; the session keeps running."
+                    .to_string(),
+            )
         } else {
             (
                 "Setting things up…".to_string(),

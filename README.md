@@ -17,7 +17,8 @@ a calm GTK4 / libadwaita interface.
   while the session runs and disappears cleanly afterwards.
 - **Separate volume & mute per listener** — each headset keeps its own level,
   independent of the other listener and of the device volume. A master volume
-  (the virtual output) stays on your media keys.
+  (the virtual output) stays on your media keys, and the app follows changes made
+  with them.
 - **Per-listener sync delay** — compensate for one path running ahead (wired +
   Bluetooth, LDAC + SBC, …) with millisecond control and ±5 ms steppers.
 - **Test tone** — four identical ticks through both paths; raise the delay on

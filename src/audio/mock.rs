@@ -88,6 +88,11 @@ impl MockHandle {
         self.with(|s| s.mix_volume)
     }
 
+    /// Simulate an external volume change, e.g. hardware media keys.
+    pub fn set_mix_volume_external(&self, volume: u8) {
+        self.with_mut(|s| s.mix_volume = Some(volume));
+    }
+
     pub fn default_sink(&self) -> Option<String> {
         self.with(|s| s.default_sink.clone())
     }
@@ -230,6 +235,10 @@ impl AudioBackend for MockBackend {
     fn set_master_volume(&mut self, _sink: &str, volume: u8) -> Result<()> {
         self.state.lock().unwrap().mix_volume = Some(volume);
         Ok(())
+    }
+
+    fn mix_volume(&mut self, _sink: &str) -> Result<Option<u8>> {
+        Ok(self.state.lock().unwrap().mix_volume)
     }
 
     fn start_loopback(&mut self, spec: &LoopbackSpec) -> Result<()> {

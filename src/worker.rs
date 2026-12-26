@@ -110,8 +110,11 @@ pub fn spawn_worker(
 
             loop {
                 let snapshot = engine.snapshot();
-                let busy = snapshot.session.running && !snapshot.all_listeners_active();
-                let interval = if busy { ACTIVE_POLL } else { IDLE_POLL };
+                let interval = if snapshot.needs_fast_poll() {
+                    ACTIVE_POLL
+                } else {
+                    IDLE_POLL
+                };
                 let wait = interval.saturating_sub(clock.last.elapsed());
 
                 match command_rx.recv_timeout(wait) {

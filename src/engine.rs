@@ -89,6 +89,18 @@ impl Snapshot {
             && !self.session.listeners.is_empty()
             && self.session.listeners.iter().all(|l| l.status.is_active())
     }
+
+    /// True while at least one path is still connecting, i.e. when the worker
+    /// should poll quickly. Missing or disconnected headphones are *not* a
+    /// reason to spin: waiting states are picked up by the regular poll.
+    pub fn needs_fast_poll(&self) -> bool {
+        self.session.running
+            && self
+                .session
+                .listeners
+                .iter()
+                .any(|l| matches!(l.status, ListenerStatus::Connecting))
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -303,12 +315,24 @@ impl Engine {
         }
 
         // Apply the master volume when it was changed in the UI/profile, or
-        // after the mix sink was recreated. External changes (hardware media
-        // keys) are left alone until the user moves the slider again.
+        // after the mix sink was recreated.
         if session.applied_master != Some(session.master_volume) {
             self.backend
                 .set_master_volume(MIX_SINK_NAME, session.master_volume)?;
             session.applied_master = Some(session.master_volume);
+        } else if let Ok(Some(actual)) = self.backend.mix_volume(MIX_SINK_NAME) {
+            // Follow external volume changes (hardware media keys change the
+            // default sink, which is our mix sink while the session runs).
+            // A one-percent difference is ignored to avoid fighting rounding.
+            let diff = (actual as i16 - session.master_volume as i16).abs();
+            if diff >= 2 {
+                session.master_volume = actual;
+                session.applied_master = Some(actual);
+                self.config.active_profile_mut().master_volume = actual;
+                self.persist();
+                let record = self.build_record(session);
+                self.save_record(record);
+            }
         }
 
         let streams = self.backend.list_streams()?;
@@ -589,23 +613,31 @@ impl Engine {
         }
     }
 
-    fn write_record(&mut self) {
-        let Some(path) = self.runtime_path.clone() else {
-            return;
-        };
-        let Some(session) = &self.session else {
-            return;
-        };
-        let record = SessionRecord::build(
+    fn build_record(&self, session: &SessionState) -> SessionRecord {
+        SessionRecord::build(
             MIX_SINK_NAME,
             session.previous_default.clone(),
             session.take_default,
             self.config.active_profile().master_volume,
             &self.config.active_profile().listeners,
-        );
+        )
+    }
+
+    fn save_record(&mut self, record: SessionRecord) {
+        let Some(path) = self.runtime_path.clone() else {
+            return;
+        };
         if let Err(err) = runtime::save_record_to(&path, &record) {
             self.config_error = Some(format!("Could not save session state: {err:#}"));
         }
+    }
+
+    fn write_record(&mut self) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let record = self.build_record(session);
+        self.save_record(record);
     }
 
     fn clear_record(&mut self) {
@@ -1574,6 +1606,64 @@ mod tests {
             .iter()
             .any(|w| w.contains("has no headphone assigned")));
         engine.stop().unwrap();
+    }
+
+    #[test]
+    fn idle_listener_does_not_require_fast_polling() {
+        let backend = MockBackend::new(two_bt_devices());
+        let mut config = AppConfig::default();
+        config.active_profile_mut().listeners[0].device = Some("bluez_output.AA.1".into());
+        let mut engine = Engine::new(Box::new(backend), config, None, None);
+        engine.tick();
+        assert!(
+            !engine.snapshot().needs_fast_poll(),
+            "stopped session never polls fast"
+        );
+        engine.start().unwrap();
+        let snap = engine.snapshot();
+        assert!(snap.session.running);
+        let b = snap.session.listeners.iter().find(|l| l.id == "b").unwrap();
+        assert_eq!(b.status, ListenerStatus::Idle);
+        assert!(!snap.all_listeners_active());
+        assert!(
+            !snap.needs_fast_poll(),
+            "an unassigned listener must not keep the worker spinning at 250 ms"
+        );
+        engine.stop().unwrap();
+    }
+
+    #[test]
+    fn external_master_volume_changes_are_followed_without_a_fight() {
+        let mut f = fixture();
+        f.engine.start().unwrap();
+        f.engine.tick();
+        assert_eq!(f.mock.mix_volume(), Some(100));
+
+        // Hardware media keys change the default sink's volume externally.
+        f.mock.set_mix_volume_external(64);
+        f.engine.tick();
+        assert_eq!(f.engine.snapshot().profile.master_volume, 64);
+        assert_eq!(
+            f.mock.mix_volume(),
+            Some(64),
+            "the engine must adopt the external volume instead of overwriting it"
+        );
+        let record = runtime::load_record_from(&f.runtime_path).unwrap();
+        assert_eq!(
+            record.master_volume, 64,
+            "the runtime record must follow the adopted volume"
+        );
+
+        // A one-percent difference is treated as rounding noise and ignored.
+        f.mock.set_mix_volume_external(65);
+        f.engine.tick();
+        assert_eq!(f.engine.snapshot().profile.master_volume, 64);
+
+        // A change from the UI still applies normally.
+        f.engine.set_master_volume(30);
+        assert_eq!(f.mock.mix_volume(), Some(30));
+        f.engine.tick();
+        assert_eq!(f.engine.snapshot().profile.master_volume, 30);
     }
 
     #[test]

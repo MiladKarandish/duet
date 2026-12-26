@@ -289,6 +289,29 @@ pub fn parse_devices(sinks_text: &str, cards_text: &str) -> Vec<DeviceInfo> {
     out
 }
 
+/// Percentage shown on the `Volume:` line of a sink block, e.g.
+/// `Volume: front-left: 65536 / 100% / 0.00 dB, …` → 100.
+pub fn parse_volume_percent(block: &str) -> Option<u8> {
+    for line in block.lines() {
+        if let Some(rest) = line.strip_prefix("\tVolume:") {
+            let part = rest.split('/').nth(1)?.trim().strip_suffix('%')?;
+            return part.parse::<u8>().ok().map(|v| v.min(100));
+        }
+    }
+    None
+}
+
+/// Current volume percentage of `sink_name` from `pactl list sinks` output.
+pub fn sink_volume_percent(sinks_text: &str, sink_name: &str) -> Option<u8> {
+    blocks(sinks_text, "Sink").iter().find_map(|block| {
+        let (fields, _) = parse_fields(block);
+        if fields.get("Name").map(String::as_str) != Some(sink_name) {
+            return None;
+        }
+        parse_volume_percent(block)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,6 +498,21 @@ Sink Input #240
         assert_eq!(inputs[1].sink_id, Some(59));
         assert!(inputs[1].mute);
         assert_eq!(inputs[1].app_name(), Some("Firefox"));
+    }
+
+    #[test]
+    fn reads_sink_volume_percentages() {
+        assert_eq!(
+            sink_volume_percent(SINKS, "bluez_output.AA_BB_CC_DD_EE_01.1"),
+            Some(62)
+        );
+        assert_eq!(
+            sink_volume_percent(SINKS, "alsa_output.pci-0000_01_00.1.hdmi-stereo-extra5"),
+            Some(40)
+        );
+        assert_eq!(sink_volume_percent(SINKS, "missing"), None);
+        assert_eq!(sink_volume_percent("", "anything"), None);
+        assert_eq!(parse_volume_percent("\tVolume: weird"), None);
     }
 
     #[test]

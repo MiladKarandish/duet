@@ -298,14 +298,21 @@ impl AudioBackend for PipeWireBackend {
         Ok(())
     }
 
+    fn mix_volume(&mut self, sink: &str) -> Result<Option<u8>> {
+        let sinks = pactl(&["list", "sinks"], "pactl list sinks")?;
+        Ok(parse::sink_volume_percent(&sinks, sink))
+    }
+
     fn start_loopback(&mut self, spec: &LoopbackSpec) -> Result<()> {
         self.stop_loopback(&spec.name)?;
+        // `--option=value` forms keep values that begin with `-` from being
+        // mistaken for another option.
         let mut cmd = Command::new("pw-loopback");
-        cmd.args(["--name", &spec.name])
-            .args(["--capture", &spec.capture_target()])
-            .args(["--playback", &spec.target_sink]);
+        cmd.arg(format!("--name={}", spec.name))
+            .arg(format!("--capture={}", spec.capture_target()))
+            .arg(format!("--playback={}", spec.target_sink));
         if spec.delay_ms > 0 {
-            cmd.args(["--delay", &format!("{:.3}", spec.delay_ms as f64 / 1000.0)]);
+            cmd.arg(format!("--delay={:.3}", spec.delay_ms as f64 / 1000.0));
         }
         cmd.env("LC_ALL", "C")
             .stdin(Stdio::null())

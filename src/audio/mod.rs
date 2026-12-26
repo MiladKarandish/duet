@@ -77,6 +77,8 @@ pub trait AudioBackend: Send {
     fn create_mix_sink(&mut self, name: &str, description: &str) -> Result<()>;
     fn destroy_mix_sink(&mut self, name: &str) -> Result<()>;
     fn set_master_volume(&mut self, sink: &str, volume: u8) -> Result<()>;
+    /// Current volume percentage of the mix sink, when it exists.
+    fn mix_volume(&mut self, sink: &str) -> Result<Option<u8>>;
 
     /// Spawn (or replace) the loopback for a listener. Returns immediately;
     /// use `list_streams` to see when the playback stream is ready.
