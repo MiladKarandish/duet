@@ -45,8 +45,8 @@ Depends: libgtk-4-1 (>= 4.12), libadwaita-1-0 (>= 1.5), pipewire, pipewire-pulse
 Recommends: mpv | vlc
 Description: Movie nights for two or up to four on Linux, built on PipeWire.
  Shared headphone audio with up to four listeners, independent volumes,
- per-listener sync delay, Bluetooth quality checks and a lip-sync assistant
- for mpv and VLC.
+ per-listener sync delay, flash-&-click calibration, Bluetooth quality checks
+ and a lip-sync assistant for mpv and VLC.
 Homepage: https://github.com/MiladKarandish/duet
 CTRL
 sed -i 's|^Exec=duet$|Exec=/usr/bin/duet|' "$DEBROOT/usr/share/applications/$APP_ID.desktop"

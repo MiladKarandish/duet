@@ -368,8 +368,9 @@ Life Note 3i path compensates for the LDAC headset arriving later.
       debounced and saved through the normal engine; the player offset line
       updates live. Starts Movie Night temporarily when needed and restores it
       on close; stops/reaps the `pw-play` child when finished or closed; test
-      tone stops calibration first. 98 tests cover track synthesis, stable
-      target/feasibility edge cases, and engine start/stop/session cleanup.
+      tone stops calibration first. The 98-test suite includes track synthesis,
+      stable target/feasibility edge cases, and engine start/stop/session
+      cleanup.
       Live GUI test drove Start → auto-start → click process → delay save →
       offset update → close cleanup.
 
