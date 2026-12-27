@@ -38,6 +38,9 @@ pub struct MockState {
     /// Reported Bluetooth link latencies keyed by upper-case MAC address.
     pub transport_delays: HashMap<String, u32>,
     pub played_files: Vec<PathBuf>,
+    /// When set, the next `create_mix_sink` fails once (simulates audio
+    /// stack startup errors for auto-start retry tests).
+    fail_next_mix_sink: bool,
     next_stream_index: u32,
 }
 
@@ -160,6 +163,11 @@ impl MockHandle {
         self.with_mut(|s| s.devices.push(device));
     }
 
+    /// Simulate a one-shot failure while creating the Duet mix sink.
+    pub fn fail_next_mix_sink(&self) {
+        self.with_mut(|s| s.fail_next_mix_sink = true);
+    }
+
     /// Simulate PipeWire restarting: everything is gone except devices.
     pub fn wipe_graph(&self) {
         self.with_mut(|s| {
@@ -254,6 +262,10 @@ impl AudioBackend for MockBackend {
 
     fn create_mix_sink(&mut self, name: &str, _description: &str) -> Result<()> {
         let mut state = self.state.lock().unwrap();
+        if state.fail_next_mix_sink {
+            state.fail_next_mix_sink = false;
+            bail!("simulated mix sink failure");
+        }
         if state.mix_sink.is_none() {
             state.mix_sink = Some(name.to_string());
         }

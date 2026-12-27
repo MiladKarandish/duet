@@ -459,7 +459,10 @@ Life Note 3i path compensates for the LDAC headset arriving later.
       also re-verified live by reopening a hidden window after a manual End
       Movie Night (default output and loopbacks stayed untouched) and by
       requesting a movie while a stop was in flight (it played once the new
-      session came up).
+      session came up). A transient auto-start failure is retried after a
+      quiet delay rather than disabling auto-start until the next reconnect,
+      and the worker sends its first snapshot before the initial auto-start so
+      the window appears immediately.
 - [ ] Optional tray icon, systemd user service, desktop-global shortcuts
       (in-app shortcuts and login autostart are done)
 - [ ] Cross-PC "second listener over Wi-Fi" (Snapcast integration)
@@ -496,14 +499,19 @@ page was driven in headless Chrome through Pause → Resume and the player-exit
 case. Added 5 unit tests (mpv IPC fake socket, MPRIS JSON fixtures, name
 cleanup, pause endpoint scoping/errors, no-player state); 90 tests total.
 
-**Hands-off Movie Night validation.** The 110-test suite (108 without the
+**Hands-off Movie Night validation.** The 112-test suite (110 without the
 GUI) includes `hands_off` unit tests for readiness/reasons, auto-start,
-disconnect grace + reconnect, manual-stop suppression/re-arm, partial-session
-hand-off, disabling while running, autostart content/quoting/atomic write/
-removal, and two worker integration tests for persisted settings and the
-auto-session lifecycle. `desktop-file-validate` passes the updated desktop
-entry (`Exec=duet %f`, video MIME types); the autostart entry was written in
-an isolated `XDG_CONFIG_HOME` and the user's real config was untouched.
+transient-failure retry, disconnect grace + reconnect, manual-stop
+suppression/re-arm, partial-session hand-off, disabling while running,
+autostart content/quoting/atomic write/removal/unsafe-path rejection, config
+round-trip and legacy defaults, and two worker integration tests for persisted
+settings and the auto-session lifecycle. `desktop-file-validate` passes the
+updated desktop entry (`Exec=duet %f`, video MIME types); the autostart entry
+was written and validated in an isolated `XDG_CONFIG_HOME` (including a
+binary path with a space) and the user's real config was untouched. Live
+runs also covered a real fake-sink disconnect/reconnect auto-stop/restart
+cycle, launching a movie through the installed desktop entry via `gio
+launch`, the menu's Quit Duet path, and relative/hyphenated movie paths.
 
 ## 9. Testing & verification
 

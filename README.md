@@ -88,6 +88,7 @@ built natively on PipeWire with a calm GTK4 / libadwaita interface.
 | PipeWire (`pipewire`, `pipewire-pulse`) | 1.2+ — tested on 1.6.2 |
 | WirePlumber | 0.5+ |
 | Command-line tools | `pactl`, `pw-cli`, `pw-dump`, `pw-loopback`, `pw-play` (`pulseaudio-utils` + PipeWire tools) |
+| `mpv` (for movie playback) | **Play Movie on All Headphones…** launches mpv with the computed lip-sync offset; without mpv Duet explains how to install it |
 | BlueZ D-Bus (`busctl`, optional) | Reads the Bluetooth transport delay used by the Lip Sync dialog; without it Duet assumes 150 ms for Bluetooth |
 | Build only | Rust **1.92+**, GTK 4.12+, libadwaita 1.5+ development packages |
 

@@ -143,6 +143,42 @@ mod tests {
     }
 
     #[test]
+    fn hands_off_settings_round_trip_and_legacy_configs_default_off() {
+        let path = temp_path("hands-off");
+        let config = AppConfig {
+            hands_off: crate::model::HandsOffSettings {
+                start_at_login: true,
+                close_to_background: true,
+                auto_session: true,
+            },
+            ..AppConfig::default()
+        };
+        save_to(&path, &config).unwrap();
+        let loaded = load_from(&path).unwrap();
+        assert_eq!(loaded.hands_off, config.hands_off);
+
+        // Configs written before Hands-off Movie Night existed load with all
+        // three switches off.
+        fs::write(
+            &path,
+            r#"{
+              "version": 1,
+              "active_profile": "legacy",
+              "profiles": [
+                { "id": "legacy", "name": "Legacy", "listeners": [] }
+              ]
+            }"#,
+        )
+        .unwrap();
+        let loaded = load_from(&path).unwrap();
+        assert_eq!(loaded.hands_off, crate::model::HandsOffSettings::default());
+        assert!(!loaded.hands_off.start_at_login);
+        assert!(!loaded.hands_off.close_to_background);
+        assert!(!loaded.hands_off.auto_session);
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
     fn new_config_version_is_refused() {
         let path = temp_path("future");
         fs::create_dir_all(path.parent().unwrap()).unwrap();

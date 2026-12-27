@@ -157,9 +157,7 @@ pub(super) fn show_hands_off_dialog(app: &Rc<App>) {
             if updating.get() {
                 return;
             }
-            app.send(EngineCommand::SetCloseToBackground {
-                enabled: switch.is_active(),
-            });
+            app.set_close_to_background(switch.is_active());
         });
     }
     {

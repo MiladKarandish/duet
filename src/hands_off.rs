@@ -16,6 +16,9 @@ pub const AUTOSTART_FILE: &str = "io.github.miladkarandish.Duet.desktop";
 /// How long a headphone may stay disconnected before an auto-managed session
 /// is ended.
 pub const AUTO_STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long to wait before retrying an automatic start that failed (for
+/// example while PipeWire is still coming up right after login).
+pub const AUTO_START_RETRY: Duration = Duration::from_secs(10);
 
 /// True when every listener in the profile has an assigned headphone and every
 /// one of those headphones is currently present in `devices`.
@@ -65,13 +68,17 @@ pub fn unready_reasons(profile: &Profile, devices: &[DeviceInfo]) -> Vec<String>
 /// - a manual **End Movie Night** while ready suppresses auto-start until the
 ///   headphones disconnect and reconnect (or the user presses Start again);
 /// - switching `auto_session` off only stops managing; it leaves any running
-///   session alone.
+///   session alone;
+/// - if an automatic start fails, it is retried after a quiet delay instead
+///   of staying idle until the headphones reconnect.
 pub struct AutoSession {
     grace: Duration,
+    retry_delay: Duration,
     profile_id: Option<String>,
     suppressed: bool,
     tracked: bool,
     unready_since: Option<Instant>,
+    retry_at: Option<Instant>,
 }
 
 impl Default for AutoSession {
@@ -82,16 +89,22 @@ impl Default for AutoSession {
 
 impl AutoSession {
     pub fn new() -> Self {
-        Self::with_grace(AUTO_STOP_GRACE)
+        Self::with_timings(AUTO_STOP_GRACE, AUTO_START_RETRY)
     }
 
     pub fn with_grace(grace: Duration) -> Self {
+        Self::with_timings(grace, AUTO_START_RETRY)
+    }
+
+    fn with_timings(grace: Duration, retry_delay: Duration) -> Self {
         Self {
             grace,
+            retry_delay,
             profile_id: None,
             suppressed: false,
             tracked: false,
             unready_since: None,
+            retry_at: None,
         }
     }
 
@@ -100,12 +113,14 @@ impl AutoSession {
     pub fn note_manual_stop(&mut self) {
         self.suppressed = true;
         self.unready_since = None;
+        self.retry_at = None;
     }
 
     /// Record an explicit user "Start Movie Night" (re-arms auto management).
     pub fn note_manual_start(&mut self) {
         self.suppressed = false;
         self.unready_since = None;
+        self.retry_at = None;
     }
 
     /// One decision step; call after engine ticks and after each command.
@@ -117,18 +132,21 @@ impl AutoSession {
             self.suppressed = false;
             self.tracked = false;
             self.unready_since = None;
+            self.retry_at = None;
         }
 
         if !snapshot.config.hands_off.auto_session {
             self.suppressed = false;
             self.tracked = false;
             self.unready_since = None;
+            self.retry_at = None;
             return;
         }
 
         let ready = headphones_ready(&snapshot.profile, &snapshot.devices);
         if !ready {
             self.suppressed = false;
+            self.retry_at = None;
             if !snapshot.session.running {
                 self.tracked = false;
                 self.unready_since = None;
@@ -156,22 +174,32 @@ impl AutoSession {
             // A running session while every headphone is connected is under
             // auto management from now on (even if started manually).
             self.tracked = true;
+            self.retry_at = None;
             return;
         }
         self.tracked = false;
         if self.suppressed {
             return;
         }
+        if let Some(retry_at) = self.retry_at {
+            if Instant::now() < retry_at {
+                return;
+            }
+        }
         match engine.start() {
-            Ok(()) => self.tracked = true,
+            Ok(()) => {
+                self.tracked = true;
+                self.retry_at = None;
+            }
             Err(err) => {
-                // Surface why hands-off auto-start did not happen, and don't
-                // spam start attempts every tick; wait for a readiness change,
-                // a manual Start, or a profile switch to try again.
+                // Surface why hands-off auto-start did not happen, then retry
+                // after a quiet delay instead of spamming every worker tick.
+                // Readiness changes, manual Start and profile switches also
+                // retry immediately.
                 engine.report(format!(
                     "Could not start Movie Night automatically: {err:#}"
                 ));
-                self.suppressed = true;
+                self.retry_at = Some(Instant::now() + self.retry_delay);
             }
         }
     }
@@ -388,6 +416,35 @@ mod tests {
     }
 
     #[test]
+    fn auto_start_retries_after_a_transient_failure() {
+        let (a, b) = device_pair();
+        let backend = MockBackend::new(vec![a, b]);
+        let mock = backend.handle();
+        mock.fail_next_mix_sink();
+        let mut engine = Engine::new(Box::new(backend), config(true), None, None);
+        engine.tick();
+        let mut auto = AutoSession::with_timings(Duration::ZERO, Duration::from_millis(100));
+
+        auto.step(&mut engine);
+        assert!(!engine.snapshot().session.running);
+        assert!(engine
+            .snapshot()
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.starts_with("Could not start Movie Night automatically")));
+
+        // Still inside the retry delay: no repeated start attempt yet.
+        auto.step(&mut engine);
+        assert!(!engine.snapshot().session.running);
+
+        std::thread::sleep(Duration::from_millis(130));
+        auto.step(&mut engine);
+        assert!(engine.snapshot().session.running);
+        assert!(engine.snapshot().notice.is_none());
+        engine.stop().unwrap();
+    }
+
+    #[test]
     fn disabled_auto_session_never_starts_or_stops() {
         let (a, b) = device_pair();
         let mut engine = engine_with(vec![a, b], false);
@@ -550,6 +607,9 @@ mod tests {
 
         let percent = autostart_entry(Path::new("/opt/100%/duet"));
         assert!(percent.contains("Exec=/opt/100%%/duet --background\n"));
+
+        let tricky = autostart_entry(Path::new("/opt/a b/duet$`\\"));
+        assert!(tricky.contains("Exec=\"/opt/a b/duet\\$\\`\\\\\" --background\n"));
 
         let dir = std::env::temp_dir().join(format!(
             "duet-autostart-test-{}-{}",

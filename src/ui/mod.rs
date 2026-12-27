@@ -35,6 +35,9 @@ use card::ListenerCard;
 
 const APP_ID: &str = "io.github.miladkarandish.Duet";
 const PENDING_TIMEOUT: Duration = Duration::from_secs(4);
+/// Keep a just-toggled Keep-running-in-the-background choice authoritative
+/// while the worker catches up, even if the audio stack is slow.
+const CLOSE_HINT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Give up waiting for Movie Night to start around a queued movie file after
 /// this long, so a cancelled or stuck start cannot surprise the user later.
 const PENDING_MOVIE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -128,9 +131,31 @@ struct App {
     mpv: RefCell<Option<std::process::Child>>,
     /// True for `--demo`, where movie playback must stay off.
     demo: bool,
+    /// Most recent Keep-running-in-the-background choice while the worker
+    /// catches up, so closing the window immediately after toggling it does
+    /// not read a stale snapshot.
+    close_hint: Cell<Option<(bool, Instant)>>,
 }
 
 impl App {
+    /// Remember and send the background preference immediately, before the
+    /// worker round-trip updates the snapshot.
+    fn set_close_to_background(&self, enabled: bool) {
+        self.close_hint.set(Some((enabled, Instant::now())));
+        self.send(EngineCommand::SetCloseToBackground { enabled });
+    }
+
+    fn close_to_background_preference(&self) -> bool {
+        if let Some((enabled, at)) = self.close_hint.get() {
+            if at.elapsed() < CLOSE_HINT_TIMEOUT {
+                return enabled;
+            }
+        }
+        self.snapshot()
+            .map(|snapshot| snapshot.config.hands_off.close_to_background)
+            .unwrap_or(false)
+    }
+
     fn send(&self, command: EngineCommand) {
         if matches!(command, EngineCommand::Stop) {
             // A pending movie request belongs to the Start it issued; ending
@@ -361,6 +386,11 @@ impl App {
         // Keep the phone remote's view of the engine current.
         if let Some(server) = self.remote.borrow().as_ref() {
             server.update_from_snapshot(&snapshot);
+        }
+        if let Some((enabled, _)) = self.close_hint.get() {
+            if snapshot.config.hands_off.close_to_background == enabled {
+                self.close_hint.set(None);
+            }
         }
         let was_running = self
             .state
@@ -1891,6 +1921,7 @@ fn build_app(
         quitting: Cell::new(false),
         mpv: RefCell::new(None),
         demo,
+        close_hint: Cell::new(None),
     });
 
     // ---- Signals: hero -----------------------------------------------------
@@ -2117,11 +2148,7 @@ fn build_app(
                 app.send(EngineCommand::Quit);
                 return glib::Propagation::Proceed;
             }
-            let keep_running = app
-                .snapshot()
-                .map(|snapshot| snapshot.config.hands_off.close_to_background)
-                .unwrap_or(false);
-            if keep_running {
+            if app.close_to_background_preference() {
                 app.window.set_visible(false);
                 glib::Propagation::Stop
             } else {
@@ -2510,7 +2537,21 @@ fn run_inner(
     // the file to GApplication so a second invocation forwards it to the
     // already-running instance (which raises its window and plays the movie).
     // All other invocations keep GTK from treating subcommands as files.
-    let _ = match &play_file {
+    // Resolve a relative movie path against this process's working directory
+    // before GApplication sees it: remote instances may have a different
+    // working directory, and a file name starting with '-' would otherwise
+    // look like an option to GApplication's parser.
+    let play_path = play_file.map(|path| {
+        if path.is_absolute() {
+            path
+        } else {
+            match std::env::current_dir() {
+                Ok(cwd) => cwd.join(path),
+                Err(_) => path,
+            }
+        }
+    });
+    let _ = match &play_path {
         Some(path) => {
             let args = [std::ffi::OsStr::new("duet"), path.as_os_str()];
             application.run_with_args_os(&args)

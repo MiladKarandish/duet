@@ -163,6 +163,11 @@ pub fn spawn_worker(
 
             let mut auto = AutoSession::new();
             engine.tick();
+            // Send the first snapshot before an auto-start can stretch into a
+            // slow PipeWire startup, so the window (or hidden background app)
+            // becomes responsive immediately and picks up the started session
+            // from the next snapshot.
+            send(&engine);
             auto.step(&mut engine);
             send(&engine);
             let mut clock = TickClock {
