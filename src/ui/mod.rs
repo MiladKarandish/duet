@@ -2,14 +2,17 @@
 
 mod calibrate;
 mod card;
+mod hands_off_ui;
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use gtk::gio;
+use gtk::gio::prelude::ApplicationExtManual;
 use gtk::glib;
 use gtk::prelude::*;
 use libadwaita as adw;
@@ -32,6 +35,9 @@ use card::ListenerCard;
 
 const APP_ID: &str = "io.github.miladkarandish.Duet";
 const PENDING_TIMEOUT: Duration = Duration::from_secs(4);
+/// Give up waiting for Movie Night to start around a queued movie file after
+/// this long, so a cancelled or stuck start cannot surprise the user later.
+const PENDING_MOVIE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Small trailing-edge debouncer: callers push values, and only the last value
 /// within `delay` is emitted (on a helper thread, so UI signals never block).
@@ -113,10 +119,24 @@ struct App {
     remote: RefCell<Option<RemoteServer>>,
     /// The open flash-&-click calibration wizard, if any.
     calibration_ui: RefCell<Option<Rc<calibrate::CalibrationUi>>>,
+    /// Movie file waiting for an engine start before mpv is launched, with
+    /// the time the request was made.
+    pending_movie: RefCell<Option<(PathBuf, Instant)>>,
+    /// True when the user explicitly chose Quit (so close-to-background lets it go).
+    quitting: Cell<bool>,
+    /// The mpv process Duet launched for a movie, if it is still running.
+    mpv: RefCell<Option<std::process::Child>>,
+    /// True for `--demo`, where movie playback must stay off.
+    demo: bool,
 }
 
 impl App {
     fn send(&self, command: EngineCommand) {
+        if matches!(command, EngineCommand::Stop) {
+            // A pending movie request belongs to the Start it issued; ending
+            // Movie Night cancels it.
+            self.pending_movie.borrow_mut().take();
+        }
         let _ = self.cmd_tx.send(command);
     }
 
@@ -168,6 +188,131 @@ impl App {
         self.calibration_ui.borrow_mut().take();
     }
 
+    /// Launch a movie on all headphones: start Movie Night if needed and open
+    /// mpv with the current lip-sync offset and private IPC socket.
+    fn request_play_movie(&self, path: PathBuf) {
+        if self.demo {
+            show_alert_on(
+                &self.window,
+                "Demo mode",
+                "Movie files are not played in demo mode — start Duet normally to watch on your headphones.",
+            );
+            return;
+        }
+        if let Some(snapshot) = self.snapshot() {
+            if snapshot.session.running && snapshot.session.mix_present {
+                self.launch_movie(&path, &snapshot);
+                return;
+            }
+        }
+        *self.pending_movie.borrow_mut() = Some((path, Instant::now()));
+        self.send(EngineCommand::Start);
+    }
+
+    fn launch_movie(&self, path: &Path, snapshot: &Snapshot) {
+        let advance =
+            crate::model::player_advance_ms(&snapshot.profile, &snapshot.devices).unwrap_or(0);
+        if let Err(err) = self.play_movie_in_mpv(path, advance) {
+            show_alert_on(
+                &self.window,
+                "Could not play the movie",
+                &format!(
+                    "Duet could not start mpv: {err}. Install mpv or press OK and start a movie manually."
+                ),
+            );
+        }
+    }
+
+    /// Reap a Duet-launched mpv that exited on its own (and clear its socket).
+    fn reap_mpv(&self) {
+        let mut slot = self.mpv.borrow_mut();
+        let exited = match slot.as_mut() {
+            Some(child) => !matches!(child.try_wait(), Ok(None)),
+            None => false,
+        };
+        if exited {
+            slot.take();
+            let _ = std::fs::remove_file(mpv_socket_path());
+        }
+    }
+
+    /// Stop the mpv Duet launched (if any) and remove its IPC socket, so no
+    /// movie keeps playing on the restored output after Movie Night ends.
+    fn stop_mpv(&self) {
+        if let Some(mut child) = self.mpv.borrow_mut().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_file(mpv_socket_path());
+    }
+
+    /// Play `path` in mpv with the given audio advance. A still-running
+    /// Duet mpv is switched to the new movie over IPC instead of stacking a
+    /// second overlapping player; the child is remembered so it can be reaped
+    /// and stopped along with the session.
+    fn play_movie_in_mpv(&self, path: &Path, advance_ms: i64) -> std::io::Result<()> {
+        self.reap_mpv();
+        let socket = mpv_socket_path();
+        let mut slot = self.mpv.borrow_mut();
+        if slot.is_some() {
+            if let Some(path_text) = path.to_str() {
+                if let Ok(stream) = std::os::unix::net::UnixStream::connect(&socket) {
+                    if send_mpv_play_commands(&stream, advance_ms, path_text) {
+                        return Ok(());
+                    }
+                }
+            }
+            // Unresponsive player: replace it rather than leave two playing.
+            if let Some(mut child) = slot.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        let child = spawn_mpv(&socket, advance_ms, path)?;
+        *slot = Some(child);
+        Ok(())
+    }
+
+    fn handle_pending_movie(&self, snapshot: &Snapshot) {
+        enum Pending {
+            Wait,
+            Launch,
+            Drop,
+        }
+        let action = {
+            let pending = self.pending_movie.borrow();
+            let Some((_, requested_at)) = pending.as_ref() else {
+                return;
+            };
+            if snapshot.session.running && snapshot.session.mix_present {
+                Pending::Launch
+            } else if !snapshot.session.running
+                && snapshot
+                    .notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.starts_with("Could not start Movie Night"))
+            {
+                // Start failed; the notice is already visible on the main window.
+                Pending::Drop
+            } else if requested_at.elapsed() >= PENDING_MOVIE_TIMEOUT {
+                Pending::Drop
+            } else {
+                Pending::Wait
+            }
+        };
+        match action {
+            Pending::Wait => {}
+            Pending::Drop => {
+                self.pending_movie.borrow_mut().take();
+            }
+            Pending::Launch => {
+                if let Some((path, _)) = self.pending_movie.borrow_mut().take() {
+                    self.launch_movie(&path, snapshot);
+                }
+            }
+        }
+    }
+
     /// Keep the menu label honest about whether the phone remote is listening.
     fn refresh_remote_menu(&self) {
         let text = if self.remote_enabled() {
@@ -186,10 +331,26 @@ impl App {
         if let Some(server) = self.remote.borrow().as_ref() {
             server.update_from_snapshot(&snapshot);
         }
+        let was_running = self
+            .state
+            .last
+            .borrow()
+            .as_ref()
+            .map(|previous| previous.session.running)
+            .unwrap_or(false);
+        self.reap_mpv();
+        if was_running && !snapshot.session.running {
+            // Movie Night ended: do not leave a Duet-launched movie playing
+            // on the output Duet just handed back.
+            self.stop_mpv();
+        }
         // Forward live snapshots to the calibration wizard while it is open.
         if let Some(ui) = self.calibration_ui() {
             ui.on_snapshot(&snapshot);
         }
+        // Launch a movie requested through "Play Movie on All Headphones" as
+        // soon as the session is up.
+        self.handle_pending_movie(&snapshot);
         self.refresh_remote_menu();
         let w = &self.widgets;
 
@@ -508,7 +669,7 @@ fn rebuild_notices(widgets: &Widgets, snapshot: &Snapshot) {
 // Dialogs
 // ---------------------------------------------------------------------------
 
-fn show_alert(app: &Rc<App>, heading: &str, body: &str) {
+fn show_alert_on(parent: &impl IsA<gtk::Widget>, heading: &str, body: &str) {
     let dialog = adw::AlertDialog::builder()
         .heading(heading)
         .body(body)
@@ -516,7 +677,11 @@ fn show_alert(app: &Rc<App>, heading: &str, body: &str) {
     dialog.add_response("ok", "Got it");
     dialog.set_default_response(Some("ok"));
     dialog.set_close_response("ok");
-    dialog.present(Some(&app.window));
+    dialog.present(Some(parent));
+}
+
+fn show_alert(app: &Rc<App>, heading: &str, body: &str) {
+    show_alert_on(&app.window, heading, body);
 }
 
 fn prompt_text(
@@ -618,14 +783,109 @@ fn mpv_socket_path() -> std::path::PathBuf {
     config::runtime_dir().join("mpv.sock")
 }
 
-/// Send `{"command":["add","audio-delay",…]}` to a running mpv IPC socket.
-fn send_mpv_ipc(socket: &std::path::Path, delta_ms: i32) -> bool {
+/// Start mpv playing `path` with the given audio advance and a private IPC
+/// socket for live lip-sync tuning.
+fn spawn_mpv(socket: &Path, advance_ms: i64, path: &Path) -> std::io::Result<std::process::Child> {
+    if let Some(parent) = socket.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::remove_file(socket);
+    let mut mpv = std::process::Command::new("mpv");
+    mpv.arg(crate::model::mpv_audio_delay_arg(advance_ms));
+    mpv.arg(format!("--input-ipc-server={}", socket.display()));
+    mpv.arg("--").arg(path);
+    mpv.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    mpv.spawn()
+}
+
+fn set_mpv_timeouts(stream: &std::os::unix::net::UnixStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+}
+
+/// Write one IPC command and wait for mpv's matching reply. Asynchronous
+/// event lines are skipped (bounded); closing the socket must wait for the
+/// reply or mpv may not process the command at all.
+fn write_mpv_command(
+    stream: &std::os::unix::net::UnixStream,
+    reader: &mut impl std::io::BufRead,
+    command: &str,
+) -> bool {
     use std::io::Write;
-    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket) else {
+    let mut writer = stream;
+    if writer.write_all(command.as_bytes()).is_err() {
+        return false;
+    }
+    for _ in 0..64 {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return false,
+            Ok(_) => {}
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if value.get("request_id").is_none() {
+            continue;
+        }
+        return value.get("error").and_then(|error| error.as_str()) == Some("success");
+    }
+    false
+}
+
+/// Send the audio-delay, loadfile and unpause commands to an already-running
+/// Duet mpv over its IPC socket.
+fn send_mpv_play_commands(
+    stream: &std::os::unix::net::UnixStream,
+    advance_ms: i64,
+    path_text: &str,
+) -> bool {
+    set_mpv_timeouts(stream);
+    let mut reader = std::io::BufReader::new(stream);
+    let commands = [
+        crate::model::mpv_ipc_set_delay(advance_ms),
+        crate::model::mpv_ipc_loadfile(path_text),
+        crate::model::mpv_ipc_unpause().to_string(),
+    ];
+    commands
+        .iter()
+        .all(|command| write_mpv_command(stream, &mut reader, command))
+}
+
+/// Pick a movie file and request playing it on all headphones.
+fn choose_movie_for_play(app: &Rc<App>) {
+    let file_dialog = gtk::FileDialog::builder()
+        .title("Choose a movie to play on all headphones")
+        .modal(true)
+        .build();
+    let window = app.window.clone();
+    let app = Rc::clone(app);
+    file_dialog.open(
+        Some(&window),
+        None::<&gtk::gio::Cancellable>,
+        move |result| {
+            let Ok(file) = result else {
+                return; // cancelled or dismissed
+            };
+            if let Some(path) = file.path() {
+                app.request_play_movie(path);
+            }
+        },
+    );
+}
+
+/// Send `{"command":["add","audio-delay",…]}` to a running mpv IPC socket
+/// and wait for its reply.
+fn send_mpv_ipc(socket: &std::path::Path, delta_ms: i32) -> bool {
+    let Ok(stream) = std::os::unix::net::UnixStream::connect(socket) else {
         return false;
     };
+    set_mpv_timeouts(&stream);
+    let mut reader = std::io::BufReader::new(&stream);
     let command = crate::model::mpv_ipc_add_delay(delta_ms);
-    stream.write_all(command.as_bytes()).is_ok()
+    write_mpv_command(&stream, &mut reader, &command)
 }
 
 /// State behind the Lip Sync dialog so the fine-tune controls can update the
@@ -638,7 +898,6 @@ struct LipSyncUi {
     command: RefCell<String>,
     trim_ms: Cell<i64>,
     base_advance_ms: Option<i64>,
-    socket: std::path::PathBuf,
 }
 
 impl LipSyncUi {
@@ -718,7 +977,7 @@ impl LipSyncUi {
         self.refresh();
         self.app
             .send(EngineCommand::AdjustLipSyncTrim { delta_ms: actual });
-        if send_mpv_ipc(&self.socket, actual) {
+        if send_mpv_ipc(&mpv_socket_path(), actual) {
             self.set_status(
                 &format!("Trim {actual:+} ms — applied to the running mpv."),
                 false,
@@ -846,7 +1105,6 @@ fn show_lip_sync_dialog(app: &Rc<App>) {
         command: RefCell::new(String::new()),
         trim_ms: Cell::new(profile.lip_sync_trim_ms as i64),
         base_advance_ms,
-        socket: mpv_socket_path(),
     });
     ui.refresh();
 
@@ -898,21 +1156,9 @@ fn show_lip_sync_dialog(app: &Rc<App>) {
                     let Some(path) = file.path() else {
                         return;
                     };
-                    if let Some(parent) = ui.socket.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::remove_file(&ui.socket);
                     let advance = ui.advance_ms().unwrap_or(0);
-                    let mut mpv = std::process::Command::new("mpv");
-                    mpv.arg(crate::model::mpv_audio_delay_arg(advance));
-                    mpv.arg(format!("--input-ipc-server={}", ui.socket.display()));
-                    mpv.arg("--")
-                        .arg(&path)
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null());
-                    match mpv.spawn() {
-                        Ok(_) => {
+                    match ui.app.play_movie_in_mpv(&path, advance) {
+                        Ok(()) => {
                             let _ = dialog.close();
                         }
                         Err(err) => {
@@ -1338,6 +1584,7 @@ fn build_app(
     application: &adw::Application,
     cmd_tx: Sender<EngineCommand>,
     initial: Snapshot,
+    demo: bool,
 ) -> Rc<App> {
     load_css();
 
@@ -1504,6 +1751,10 @@ fn build_app(
     let item_rename = menu_item("document-edit-symbolic", "Rename Profile…");
     let item_delete = menu_item("user-trash-symbolic", "Delete Profile");
     let sep1 = gtk::Separator::new(gtk::Orientation::Horizontal);
+    let item_play_movie = menu_item("video-x-generic-symbolic", "Play Movie on All Headphones…");
+    item_play_movie.set_tooltip_text(Some(
+        "Start Movie Night if needed and open a movie in mpv with the right lip-sync offset",
+    ));
     let item_apps = menu_item("applications-multimedia-symbolic", "Playing Apps…");
     item_apps.set_tooltip_text(Some(
         "Choose which apps play through Duet and which bypass it",
@@ -1521,18 +1772,24 @@ fn build_app(
     item_calibrate.set_tooltip_text(Some(
         "Line each listener's click up with a flashing screen and save their delay",
     ));
+    let item_hands_off = menu_item("preferences-system-symbolic", "Hands-off Movie Night…");
+    item_hands_off.set_tooltip_text(Some(
+        "Start at login, keep running in the background, and start with your headphones",
+    ));
     let sep2 = gtk::Separator::new(gtk::Orientation::Horizontal);
     let item_about = menu_item("help-about-symbolic", "About Duet");
-    let item_quit = menu_item("application-exit-symbolic", "Quit");
+    let item_quit = menu_item("application-exit-symbolic", "Quit Duet");
     menu_box.append(&item_new);
     menu_box.append(&item_rename);
     menu_box.append(&item_delete);
     menu_box.append(&sep1);
+    menu_box.append(&item_play_movie);
     menu_box.append(&item_apps);
     menu_box.append(&item_remote);
     menu_box.append(&item_resync);
     menu_box.append(&item_sync);
     menu_box.append(&item_calibrate);
+    menu_box.append(&item_hands_off);
     menu_box.append(&sep2);
     menu_box.append(&item_about);
     menu_box.append(&item_quit);
@@ -1596,6 +1853,10 @@ fn build_app(
         },
         remote: RefCell::new(None),
         calibration_ui: RefCell::new(None),
+        pending_movie: RefCell::new(None),
+        quitting: Cell::new(false),
+        mpv: RefCell::new(None),
+        demo,
     });
 
     // ---- Signals: hero -----------------------------------------------------
@@ -1731,6 +1992,22 @@ fn build_app(
     {
         let app = Rc::clone(&app);
         let popover = menu_popover.clone();
+        item_play_movie.connect_clicked(move |_| {
+            popover.popdown();
+            choose_movie_for_play(&app);
+        });
+    }
+    {
+        let app = Rc::clone(&app);
+        let popover = menu_popover.clone();
+        item_hands_off.connect_clicked(move |_| {
+            popover.popdown();
+            hands_off_ui::show_hands_off_dialog(&app);
+        });
+    }
+    {
+        let app = Rc::clone(&app);
+        let popover = menu_popover.clone();
         item_apps.connect_clicked(move |_| {
             popover.popdown();
             let app_dialog = Rc::clone(&app);
@@ -1790,18 +2067,35 @@ fn build_app(
         let popover = menu_popover.clone();
         item_quit.connect_clicked(move |_| {
             popover.popdown();
+            app.quitting.set(true);
             app.window.close();
         });
     }
 
-    // ---- Window close: end the session cleanly -----------------------------
+    // ---- Window close: Quit, or hide when background mode is on ------------
     {
         let app = Rc::clone(&app);
         let window = app.window.clone();
         window.connect_close_request(move |_| {
-            app.disable_remote();
-            app.send(EngineCommand::Quit);
-            glib::Propagation::Proceed
+            if app.quitting.get() {
+                app.disable_remote();
+                app.stop_mpv();
+                app.send(EngineCommand::Quit);
+                return glib::Propagation::Proceed;
+            }
+            let keep_running = app
+                .snapshot()
+                .map(|snapshot| snapshot.config.hands_off.close_to_background)
+                .unwrap_or(false);
+            if keep_running {
+                app.window.set_visible(false);
+                glib::Propagation::Stop
+            } else {
+                app.disable_remote();
+                app.stop_mpv();
+                app.send(EngineCommand::Quit);
+                glib::Propagation::Proceed
+            }
         });
     }
 
@@ -1868,9 +2162,25 @@ fn present_window(
     application: &adw::Application,
     cmd_tx: Sender<EngineCommand>,
     snapshots: async_channel::Receiver<Snapshot>,
+    app_handle: &Rc<RefCell<Option<Weak<App>>>>,
+    pending_play: &Rc<RefCell<Option<PathBuf>>>,
+    present: bool,
+    demo: bool,
 ) {
+    if let Some(app) = app_handle.borrow().as_ref().and_then(Weak::upgrade) {
+        if present {
+            app.window.present();
+        }
+        if let Some(path) = pending_play.borrow_mut().take() {
+            app.window.present();
+            app.request_play_movie(path);
+        }
+        return;
+    }
     if let Some(existing) = application.active_window() {
-        existing.present();
+        if present {
+            existing.present();
+        }
         return;
     }
 
@@ -1883,9 +2193,16 @@ fn present_window(
         }
     };
 
-    let app = build_app(application, cmd_tx, initial.clone());
+    let app = build_app(application, cmd_tx, initial.clone(), demo);
     app.refresh(initial);
-    app.window.present();
+    *app_handle.borrow_mut() = Some(Rc::downgrade(&app));
+    if present {
+        app.window.present();
+    }
+    if let Some(path) = pending_play.borrow_mut().take() {
+        app.window.present();
+        app.request_play_movie(path);
+    }
 
     // Development helper: open the lip-sync dialog shortly after launch so it
     // can be inspected/screenshotted without clicking (DUET_OPEN_LIP_SYNC=1).
@@ -1928,6 +2245,16 @@ fn present_window(
         });
     }
 
+    // Development / documentation helper: open the hands-off settings dialog
+    // shortly after launch (DUET_OPEN_HANDS_OFF=1).
+    if std::env::var_os("DUET_OPEN_HANDS_OFF").is_some() {
+        let app = Rc::clone(&app);
+        let _ = glib::timeout_add_local(Duration::from_millis(900), move || {
+            hands_off_ui::show_hands_off_dialog(&app);
+            glib::ControlFlow::Break
+        });
+    }
+
     // Development / documentation helper: render the window to a PNG once it
     // has settled, then close (set DUET_SCREENSHOT=/path/to.png).
     if let Some(path) = std::env::var_os("DUET_SCREENSHOT") {
@@ -1937,6 +2264,7 @@ fn present_window(
             if let Err(err) = save_window_png(&app.window, &path) {
                 eprintln!("could not save screenshot to {}: {err:#}", path.display());
             }
+            app.quitting.set(true);
             app.window.close();
             glib::ControlFlow::Break
         });
@@ -1982,6 +2310,25 @@ fn save_window_png(window: &adw::ApplicationWindow, path: &std::path::Path) -> R
 /// `duet start`). With `demo`, a simulated pair of headphones is used instead
 /// of PipeWire and nothing is saved or played.
 pub fn run(auto_start: bool, demo: bool) -> Result<()> {
+    run_inner(auto_start, demo, false, None)
+}
+
+/// Launch the GUI hidden, so login autostart waits quietly for headphones.
+pub fn run_background(demo: bool) -> Result<()> {
+    run_inner(false, demo, true, None)
+}
+
+/// Launch the GUI and start playing `file` on all headphones.
+pub fn run_play(file: PathBuf) -> Result<()> {
+    run_inner(false, false, false, Some(file))
+}
+
+fn run_inner(
+    auto_start: bool,
+    demo: bool,
+    background: bool,
+    play_file: Option<PathBuf>,
+) -> Result<()> {
     let (backend, config, config_path, runtime_path): (
         Box<dyn AudioBackend>,
         _,
@@ -2009,19 +2356,65 @@ pub fn run(auto_start: bool, demo: bool) -> Result<()> {
     let (snapshot_tx, snapshot_rx) = async_channel::unbounded::<Snapshot>();
     let worker_handle = worker::spawn_worker(engine, cmd_rx, snapshot_tx);
 
-    let application = adw::Application::builder().application_id(APP_ID).build();
+    let application = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_OPEN)
+        .build();
+    let app_handle: Rc<RefCell<Option<Weak<App>>>> = Rc::new(RefCell::new(None));
+    let pending_play: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
+    let first_activation = Rc::new(Cell::new(true));
     {
         let cmd_tx = cmd_tx.clone();
         let snapshot_rx = snapshot_rx.clone();
+        let app_handle = Rc::clone(&app_handle);
+        let pending_play = Rc::clone(&pending_play);
+        let first_activation = Rc::clone(&first_activation);
         // Auto-start only for the first activation of the primary instance.
         // A second `duet start` that merely raises an existing window must not
         // start (and immediately tear down) a session in its own process.
         let auto_start_once = Cell::new(auto_start);
         application.connect_activate(move |app| {
-            present_window(app, cmd_tx.clone(), snapshot_rx.clone());
+            let first = first_activation.replace(false);
+            let present = !(first && background);
+            present_window(
+                app,
+                cmd_tx.clone(),
+                snapshot_rx.clone(),
+                &app_handle,
+                &pending_play,
+                present,
+                demo,
+            );
             if auto_start_once.replace(false) {
                 let _ = cmd_tx.send(EngineCommand::Start);
             }
+        });
+    }
+    {
+        let cmd_tx = cmd_tx.clone();
+        let snapshot_rx = snapshot_rx.clone();
+        let app_handle = Rc::clone(&app_handle);
+        let pending_play = Rc::clone(&pending_play);
+        let first_activation = Rc::clone(&first_activation);
+        // File arguments arrive here, both for a fresh primary instance and
+        // when a second `duet play FILE` forwards them to the running one.
+        application.connect_open(move |app, files, _hint| {
+            if let Some(path) = files.iter().find_map(|file| file.path()) {
+                *pending_play.borrow_mut() = Some(path);
+            } else {
+                return;
+            }
+            let first = first_activation.replace(false);
+            let present = !(first && background);
+            present_window(
+                app,
+                cmd_tx.clone(),
+                snapshot_rx.clone(),
+                &app_handle,
+                &pending_play,
+                present,
+                demo,
+            );
         });
     }
 
@@ -2037,17 +2430,35 @@ pub fn run(auto_start: bool, demo: bool) -> Result<()> {
     {
         let flag = stop_requested.clone();
         let app = application.clone();
+        let app_handle = Rc::clone(&app_handle);
         let _ = glib::timeout_add_local(Duration::from_millis(200), move || {
             if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Some(app) = app_handle.borrow().as_ref().and_then(Weak::upgrade) {
+                    app.stop_mpv();
+                }
                 app.quit();
             }
             glib::ControlFlow::Continue
         });
     }
 
-    // The CLI arguments were already consumed by clap; keep GTK from treating
-    // a subcommand such as `start` as a file to open.
-    let _ = application.run_with_args(&["duet"]);
+    // The CLI arguments were consumed by clap. For `duet play FILE` we hand
+    // the file to GApplication so a second invocation forwards it to the
+    // already-running instance (which raises its window and plays the movie).
+    // All other invocations keep GTK from treating subcommands as files.
+    let _ = match &play_file {
+        Some(path) => {
+            let args = [std::ffi::OsStr::new("duet"), path.as_os_str()];
+            application.run_with_args_os(&args)
+        }
+        None => application.run_with_args(&["duet"]),
+    };
+
+    // Any exit path (including one outside close_request) must not leave a
+    // Duet-launched mpv playing on the restored output.
+    if let Some(app) = app_handle.borrow().as_ref().and_then(Weak::upgrade) {
+        app.stop_mpv();
+    }
 
     // Make sure the session is torn down before the process exits.
     let _ = cmd_tx.send(EngineCommand::Quit);

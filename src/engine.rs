@@ -313,6 +313,12 @@ impl Engine {
         self.session.is_some()
     }
 
+    /// False for throwaway engines (demo mode, tests without paths) that must
+    /// not touch real user files such as the login autostart entry.
+    pub fn has_config_path(&self) -> bool {
+        self.config_path.is_some()
+    }
+
     /// Attach a user-facing message to snapshots until the next user action
     /// (used by the worker for command errors such as a failed `start`).
     pub fn report(&mut self, message: impl Into<String>) {
@@ -1035,6 +1041,16 @@ impl Engine {
         }
         self.after_change();
         true
+    }
+
+    /// Update the app-level hands-off settings and save them. No-op when the
+    /// settings did not actually change.
+    pub fn set_hands_off(&mut self, update: impl FnOnce(&mut crate::model::HandsOffSettings)) {
+        let before = self.config.hands_off;
+        update(&mut self.config.hands_off);
+        if self.config.hands_off != before {
+            self.after_change();
+        }
     }
 
     /// Nudge the active profile's lip-sync fine tuning by `delta_ms`.

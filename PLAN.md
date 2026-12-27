@@ -155,7 +155,12 @@ stays device-agnostic.
       ],
       "use_as_default_sink": true
     }
-  ]
+  ],
+  "hands_off": {
+    "start_at_login": false,
+    "close_to_background": false,
+    "auto_session": false
+  }
 }
 ```
 
@@ -194,8 +199,17 @@ A single calm window, native GNOME look:
   (`Reported Bluetooth latency: ~150 ms`) when the headset provides it.
 - **Quality tips:** contextual `AdwBanner`/toast for HFP, missing device,
   non-48 kHz rate, or shared-adapter mismatch.
-- **Menu:** About Duet, Preferences (open config folder / restore defaults),
-  Quit. Closing the window ends an active session cleanly.
+- **Menu:** New / Rename / Delete Profile, Play Movie on All Headphones…,
+  Playing Apps…, Phone Remote…, Re-sync Audio, Lip Sync…, Calibrate Sync…,
+  Hands-off Movie Night…, About, Quit Duet. Closing the window ends an active
+  session cleanly, or hides Duet when background mode is enabled.
+- **Hands-off Movie Night…** dialog: saved switches for **Start Duet at
+  login** (XDG autostart entry launching `duet --background`), **Keep running
+  in the background** (window close hides; Quit Duet exits), and **Auto-start
+  with headphones** (start when every assigned headphone is connected, end an
+  auto-managed session after a five-second disconnect grace, start from a
+  headphone-disconnect/reconnect or manual re-arm after a manual End Movie
+  Night). Shows live readiness reasons and any autostart write error.
 - **Icons/art:** custom app icon (two overlapping headphone arcs forming a
   duet mark), monochrome symbolic icon for the tray later.
 - Dark/light follow the system Adwaita theme; no custom chrome. Keyboard
@@ -212,6 +226,9 @@ The same binary exposes headless commands (great for scripts and debugging):
 ```
 duet                     # launch the GUI
 duet --demo              # GUI with two simulated headphones (no audio touched)
+duet --background        # launch hidden (login autostart)
+duet FILE                # start Movie Night if needed and play FILE in mpv
+duet play FILE           # same, as a subcommand / desktop "Open With" target
 duet start [--headless]  # GUI that starts immediately, or foreground daemon
 duet devices             # list outputs (codec/profile/rate/state)
 duet status              # what is playing where; listeners; delays; health
@@ -244,9 +261,11 @@ src/
     pipewire.rs      real backend: pactl, pw-cli, pw-dump, pw-loopback, pw-play, /proc
     mock.rs          in-memory backend for engine tests and demo mode
   engine.rs          session state machine: start/stop/reconcile/health
+  hands_off.rs       XDG autostart entry + AutoSession headphone lifecycle
   tone.rs            WAV generator (sync ticks)
   worker.rs          engine worker thread; command channel + snapshot channel
   ui/                GTK4/libadwaita front-end (window, listener cards, dialogs, CSS)
+  ui/hands_off_ui.rs Hands-off Movie Night settings dialog
   cli.rs             CLI rendering + command handlers
 data/                .desktop, app icon, AppStream metainfo
 scripts/             install.sh, smoke-test.sh
@@ -257,7 +276,7 @@ Dependencies kept lean and deliberate: `serde`, `serde_json`, `clap`,
 
 ---
 
-## 8. Roadmap & status (as of 2026-12-26)
+## 8. Roadmap & status (as of 2026-12-27)
 
 ### Phase 0 — Foundation ✅
 - [x] Repo, design doc, license, workspace
@@ -409,8 +428,33 @@ Life Note 3i path compensates for the LDAC headset arriving later.
       4 independent live paths, live add/remove with persistence and device
       reassignment, the 4-listener limit, last-listener protection, and the
       slowest-of-4 lip-sync recommendation.
-- [ ] Tray icon, systemd user service, desktop-global shortcuts (in-app
-      shortcuts are done)
+- [x] Hands-off Movie Night: **Play Movie on All Headphones…** (file picker
+      or `duet FILE` / `duet play FILE` / desktop "Open With Duet") starts
+      Movie Night if needed and launches mpv with the computed lip-sync offset
+      and Duet's private IPC socket; choosing another movie switches the
+      existing mpv via IPC instead of stacking players. Ending Movie Night or
+      quitting closes Duet's mpv so no audio leaks to the restored output.
+      **Hands-off Movie Night…** persists `AppConfig.hands_off`
+      (`start_at_login`, `close_to_background`, `auto_session`): XDG autostart
+      entry (`duet --background`), background close hides while session/remote/
+      movie keep running (menu **Quit Duet** exits), and AutoSession starts
+      when every assigned headphone is connected, ends after a 5 s disconnect
+      grace, respects a manual End Movie Night until reconnect/re-arm, leaves
+      manual partial sessions alone until all headphones are ready, and never
+      stops a running session when switched off. Single-instance GApplication
+      `HANDLES_OPEN` forwards files and re-presents a hidden window. Settings
+      dialog shows live readiness and autostart errors. Live-verified on a
+      temporary config with the built-in analog sink (Bluetooth/BlueZ was
+      offline): background launch stayed hidden and auto-started, second
+      launch re-presented, close hid and kept the session, End stopped and
+      stayed stopped, switching auto-session off left the session running,
+      SIGTERM cleaned up session/mpv/record, fresh and forwarded movie opens
+      launched mpv with `--audio-delay=-0.120` from the profile trim, reused
+      one mpv for a quoted filename, and closed mpv on End Movie Night.
+      Worker integration tests cover persisted settings, auto-start, manual
+      stop suppression, and the no-autostart-file demo guard.
+- [ ] Optional tray icon, systemd user service, desktop-global shortcuts
+      (in-app shortcuts and login autostart are done)
 - [ ] Cross-PC "second listener over Wi-Fi" (Snapcast integration)
 - [ ] Voice effects for the mic (separate subsystem, later)
 
@@ -444,6 +488,15 @@ and the API toggled its actual `pause` property (`false` ↔ `true`). The phone
 page was driven in headless Chrome through Pause → Resume and the player-exit
 case. Added 5 unit tests (mpv IPC fake socket, MPRIS JSON fixtures, name
 cleanup, pause endpoint scoping/errors, no-player state); 90 tests total.
+
+**Hands-off Movie Night validation.** The 109-test suite (107 without the
+GUI) includes `hands_off` unit tests for readiness/reasons, auto-start,
+disconnect grace + reconnect, manual-stop suppression/re-arm, partial-session
+hand-off, disabling while running, autostart content/quoting/atomic write/
+removal, and two worker integration tests for persisted settings and the
+auto-session lifecycle. `desktop-file-validate` passes the updated desktop
+entry (`Exec=duet %f`, video MIME types); the autostart entry was written in
+an isolated `XDG_CONFIG_HOME` and the user's real config was untouched.
 
 ## 9. Testing & verification
 

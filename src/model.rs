@@ -264,12 +264,28 @@ impl Default for Profile {
     }
 }
 
+/// App-level hands-off Movie Night preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct HandsOffSettings {
+    /// Launch Duet quietly at login (XDG autostart entry).
+    pub start_at_login: bool,
+    /// Closing the window hides Duet instead of ending the session.
+    pub close_to_background: bool,
+    /// Start when every assigned headphone is connected and end a few
+    /// seconds after one disconnects.
+    pub auto_session: bool,
+}
+
 /// Everything persisted to `~/.config/duet/config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     pub version: u32,
     pub active_profile: String,
     pub profiles: Vec<Profile>,
+    /// Hands-off Movie Night options (start at login, background, auto-session).
+    #[serde(default)]
+    pub hands_off: HandsOffSettings,
 }
 
 pub const CONFIG_VERSION: u32 = 1;
@@ -280,6 +296,7 @@ impl Default for AppConfig {
             version: CONFIG_VERSION,
             active_profile: "movie-night".to_string(),
             profiles: vec![Profile::default()],
+            hands_off: HandsOffSettings::default(),
         }
     }
 }
@@ -534,6 +551,27 @@ pub fn mpv_ipc_add_delay(delta_ms: i32) -> String {
     format!("{{\"command\":[\"add\",\"audio-delay\",{seconds:.3}]}}\n")
 }
 
+/// JSON command for mpv's IPC socket that sets the running player's
+/// `audio-delay` for `advance_ms` of audio advance (positive = audio earlier).
+pub fn mpv_ipc_set_delay(advance_ms: i64) -> String {
+    let seconds = -(advance_ms as f64) / 1000.0;
+    let seconds = if seconds == 0.0 { 0.0 } else { seconds };
+    format!("{{\"command\":[\"set_property\",\"audio-delay\",{seconds:.3}]}}\n")
+}
+
+/// JSON command for mpv's IPC socket that replaces what is playing with
+/// `path` (properly JSON-escaped).
+pub fn mpv_ipc_loadfile(path: &str) -> String {
+    let quoted = serde_json::to_string(path).unwrap_or_else(|_| "\"\"".to_string());
+    format!("{{\"command\":[\"loadfile\",{quoted},\"replace\"]}}\n")
+}
+
+/// JSON command for mpv's IPC socket that clears the pause flag so a newly
+/// loaded movie and a fresh Duet-launched player behave the same way.
+pub fn mpv_ipc_unpause() -> &'static str {
+    "{\"command\":[\"set_property\",\"pause\",false]}\n"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -725,6 +763,22 @@ mod tests {
         assert_eq!(
             mpv_ipc_add_delay(0),
             "{\"command\":[\"add\",\"audio-delay\",0.000]}\n"
+        );
+        assert_eq!(
+            mpv_ipc_set_delay(150),
+            "{\"command\":[\"set_property\",\"audio-delay\",-0.150]}\n"
+        );
+        assert_eq!(
+            mpv_ipc_set_delay(0),
+            "{\"command\":[\"set_property\",\"audio-delay\",0.000]}\n"
+        );
+        assert_eq!(
+            mpv_ipc_loadfile("/movies/My \"Film\".mkv"),
+            "{\"command\":[\"loadfile\",\"/movies/My \\\"Film\\\".mkv\",\"replace\"]}\n"
+        );
+        assert_eq!(
+            mpv_ipc_unpause(),
+            "{\"command\":[\"set_property\",\"pause\",false]}\n"
         );
     }
 

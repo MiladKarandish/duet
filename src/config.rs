@@ -41,7 +41,7 @@ pub fn cache_dir() -> PathBuf {
 
 /// An XDG base directory variable, ignoring empty or relative values as the
 /// XDG Base Directory specification requires.
-fn xdg_dir(variable: &str) -> Option<PathBuf> {
+pub(crate) fn xdg_dir(variable: &str) -> Option<PathBuf> {
     let value = std::env::var_os(variable)?;
     let path = PathBuf::from(value);
     path.is_absolute().then_some(path)

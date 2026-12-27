@@ -11,6 +11,11 @@
       at once, with a separate volume and its own delay for every listener.
     </p>
     <p>
+      Hands-off Movie Night can launch Duet at login, keep it running in the
+      background, start and end sessions as your headphones connect, and open a
+      movie in mpv on every pair of headphones with the right lip-sync offset.
+    </p>
+    <p>
       It runs natively on PipeWire: a temporary virtual output collects the
       movie audio and hands it to one loopback per listener. Each listener card
       shows the active Bluetooth codec and profile, lets you tune volume and

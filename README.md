@@ -42,6 +42,16 @@ built natively on PipeWire with a calm GTK4 / libadwaita interface.
   until their click lands on the flash. Delays save straight to the profile and
   the player offset updates automatically. Works for 1–4 listeners and starts
   Movie Night temporarily if needed.
+- **Play Movie on All Headphones** — **Play Movie on All Headphones…** in the
+  menu asks for a movie file, starts Movie Night if needed, and opens mpv with
+  `--audio-delay` already derived from the slowest headphone path (plus your
+  profile's lip-sync trim) and Duet's private IPC socket, so Lip Sync and the
+  phone remote can control it. Choosing another movie reuses the same player.
+  Video files can also be opened from the file manager with **Open With → Duet**.
+- **Hands-off Movie Night** — **Hands-off Movie Night…** in the menu can start
+  Duet quietly at login, keep it running in the background when the window is
+  closed, and start or end Movie Night automatically as your assigned
+  headphones connect and disconnect. Everything is saved in the config file.
 - **Per-app routing** — **Playing Apps…** in the menu lists apps currently
   producing audio and lets you keep chosen ones out of Duet (they play directly
   to your usual output) or send them back through all headphones. Rules are
@@ -62,8 +72,8 @@ built natively on PipeWire with a calm GTK4 / libadwaita interface.
 - **Crash-safe** — every session writes a small runtime record; `duet stop`
   ends a live session gracefully or cleans up after a crash (stale loopbacks,
   orphaned sink, default output restored).
-- **Headless command line** — `status`, `devices`, `doctor`, `tone`,
-  `start --headless`, `stop`.
+- **Headless & scriptable command line** — `status`, `devices`, `doctor`,
+  `tone`, `play`, `start --headless`, `stop`.
 - **Demo mode** — `duet --demo` previews the full interface with two simulated
   headphones without touching audio or config.
 
@@ -137,17 +147,53 @@ GitHub Release.
    land together. Bluetooth usually lags a little; wiring one listener makes
    syncing easy (delay the wired side). For a guided by-ear check against a
    visual flash, use **Calibrate Sync…** (see below).
-4. Play your movie. Each person sets their own volume on their card; the master
-   slider (and your media keys) control the whole mix.
-5. Press **End Movie Night** — or just close the window. Audio returns to the
-   previous output, playing apps are handed back, and the temporary devices
-   are removed.
+4. Play your movie — click **Play Movie on All Headphones…** in the menu (or
+   open a video file with **Open With → Duet**) and Duet starts Movie Night if
+   needed, then launches mpv with the right lip-sync offset. Each person sets
+   their own volume on their card; the master slider (and your media keys)
+   control the whole mix.
+5. Press **End Movie Night** — or close the window (when **Keep running in the
+   background** is off). Audio returns to the previous output, playing apps
+   are handed back, the temporary devices are removed, and any movie Duet
+   launched is closed.
 
-The header-bar menu holds **New / Rename / Delete Profile**, **Playing Apps…**,
-**Phone Remote…**, **Re-sync Audio**, **Lip Sync…**, **Calibrate Sync…**,
-**About** and **Quit**.
-Closing the window (or `Ctrl+C` / `SIGTERM` in a terminal) always ends the
-session cleanly.
+The header-bar menu holds **New / Rename / Delete Profile**, **Play Movie on
+All Headphones…**, **Playing Apps…**, **Phone Remote…**, **Re-sync Audio**,
+**Lip Sync…**, **Calibrate Sync…**, **Hands-off Movie Night…**, **About** and
+**Quit Duet**.
+Closing the window ends the session cleanly unless **Keep running in the
+background** is on (then it hides); `Ctrl+C` / `SIGTERM` in a terminal always
+ends the session and exits.
+
+### Hands-off Movie Night
+
+Open **Hands-off Movie Night…** from the menu for three saved switches:
+
+- **Start Duet at login** writes a standard XDG autostart entry to
+  `~/.config/autostart/io.github.miladkarandish.Duet.desktop` that launches
+  `duet --background` quietly when you log in. Turning the switch off removes
+  the entry.
+- **Keep running in the background** makes the window's close button hide Duet
+  instead of quitting. The session, phone remote and movie keep running; click
+  Duet in the app grid or run `duet` again to bring the window back. **Quit
+  Duet** from the menu exits completely. (There is no tray icon yet.)
+- **Auto-start with headphones** watches the active profile's headphone
+  assignments. Movie Night starts automatically once every listener has an
+  assigned headphone connected, and ends after about five seconds if one
+  disconnects (closing any movie Duet launched with it). If you press **End
+  Movie Night** yourself, auto-start waits until the headphones reconnect (or
+  you press **Start Movie Night**). A manual session started while some
+  headphones are missing is left alone; it becomes auto-managed once all
+  assigned headphones are ready. Turning auto-start off never ends a running
+  session.
+
+<p align="center">
+  <img src="screenshots/hands-off.png" alt="Duet Hands-off Movie Night settings" width="520">
+</p>
+
+Duet is single-instance: launching it or opening a movie while it is already
+running (including while hidden in the background) reopens the existing window
+and hands the file to the running app.
 
 ### Three or four listeners
 
@@ -315,6 +361,9 @@ switch it on to send it through all headphones. The exclusions are stored in
 ```text
 duet                     Launch the GUI
 duet --demo              Launch the GUI with two simulated headphones (no audio touched)
+duet --background        Launch hidden in the background (used by login autostart)
+duet FILE                Start Movie Night if needed and play FILE in mpv
+duet play FILE           Same as `duet FILE` (used by “Open With Duet”)
 duet start               Launch the GUI and start a session immediately
 duet start --headless    Run a session in the foreground until Ctrl+C
 duet start --demo        Launch the GUI in demo mode and start a demo session
@@ -352,11 +401,17 @@ closed.
         { "id": "b", "name": "Guest", "device": "bluez_output.…2", "volume": 58, "muted": false, "delay_ms": 140 }
       ]
     }
-  ]
+  ],
+  "hands_off": {
+    "start_at_login": false,
+    "close_to_background": true,
+    "auto_session": true
+  }
 }
 ```
 
-A corrupt config is never overwritten; Duet reports the parse error instead. A
+The optional `hands_off` block stores the Hands-off Movie Night switches
+(all default to `false` when missing). A corrupt config is never overwritten; Duet reports the parse error instead. A
 config from a newer version is refused. Runtime session state lives separately
 in `$XDG_RUNTIME_DIR/duet/session.json` and is removed when the session ends.
 
@@ -414,10 +469,12 @@ src/audio/parse.rs    pure parsers for pactl output (fixtures in tests)
 src/audio/pipewire.rs real backend (pactl, pw-cli, pw-dump, pw-loopback, pw-play)
 src/audio/mock.rs     in-memory backend for engine tests and --demo
 src/engine.rs         session state machine (start/stop/reconcile/health)
+src/hands_off.rs      autostart entry + automatic headphone session lifecycle
 src/tone.rs           generated sync test tone + calibration click track (WAV)
 src/worker.rs         engine worker thread bridging UI ↔ engine
 src/ui/               GTK4/libadwaita window, listener cards, dialogs, CSS
 src/ui/calibrate.rs   flash-&-click sync calibration wizard
+src/ui/hands_off_ui.rs  Hands-off Movie Night settings dialog
 src/demo.rs           simulated headphones for `duet --demo`
 data/                 desktop entry, icon, AppStream metainfo
 ```
@@ -431,8 +488,11 @@ data/                 desktop entry, icon, AppStream metainfo
   kept private to your network. It is off by default and links die when you
   turn it off or quit Duet.
 - A microphone/loopback **measured** latency pass beyond the by-ear
-  flash-&-click wizard, tray/global desktop hotkeys and a cross-PC bridge are
-  planned (see [PLAN.md](PLAN.md)); voice effects are out of scope for now.
+  flash-&-click wizard, an optional tray icon, desktop-global hotkeys and a
+  cross-PC bridge are planned (see [PLAN.md](PLAN.md)); voice effects are out
+  of scope for now. Login autostart and background running are available via
+  **Hands-off Movie Night**; reopen a hidden window from the app grid or by
+  running `duet`.
 - The lip-sync recommendation is only as good as the latency the headset
   reports and the by-ear calibration; wired outputs need no correction and
   Bluetooth headsets without a report fall back to 150 ms.

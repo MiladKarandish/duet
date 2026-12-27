@@ -49,7 +49,7 @@ Description: Movie nights for two or up to four on Linux, built on PipeWire.
  and a lip-sync assistant for mpv and VLC.
 Homepage: https://github.com/MiladKarandish/duet
 CTRL
-sed -i 's|^Exec=duet$|Exec=/usr/bin/duet|' "$DEBROOT/usr/share/applications/$APP_ID.desktop"
+sed -i 's|^Exec=duet|Exec=/usr/bin/duet|' "$DEBROOT/usr/share/applications/$APP_ID.desktop"
 dpkg-deb --build --root-owner-group "$DEBROOT" "$DIST/duet_${VERSION}_${ARCH}.deb" >/dev/null
 
 echo "Built:"

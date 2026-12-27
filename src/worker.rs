@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use async_channel::Sender as AsyncSender;
 
 use crate::engine::{Engine, Snapshot};
+use crate::hands_off::AutoSession;
 
 const ACTIVE_POLL: Duration = Duration::from_millis(250);
 const IDLE_POLL: Duration = Duration::from_millis(1500);
@@ -37,6 +38,9 @@ pub enum EngineCommand {
     StopCalibrationTone,
     AdjustLipSyncTrim { delta_ms: i32 },
     SetAppIncluded { app_name: String, included: bool },
+    SetStartAtLogin { enabled: bool },
+    SetCloseToBackground { enabled: bool },
+    SetAutoSession { enabled: bool },
     Resync,
     Refresh,
     Quit,
@@ -101,6 +105,26 @@ pub fn handle_command(engine: &mut Engine, command: EngineCommand) {
         EngineCommand::SetAppIncluded { app_name, included } => {
             engine.set_app_included(&app_name, included);
         }
+        EngineCommand::SetStartAtLogin { enabled } => {
+            if !engine.has_config_path() {
+                // Demo/throwaway engine: remember the toggle without writing
+                // a real autostart file for a temporary executable.
+                engine.set_hands_off(|settings| settings.start_at_login = enabled);
+            } else {
+                match crate::hands_off::set_autostart(enabled) {
+                    Ok(()) => engine.set_hands_off(|settings| settings.start_at_login = enabled),
+                    Err(err) => engine.report(format!(
+                        "Could not update the login autostart entry: {err:#}"
+                    )),
+                }
+            }
+        }
+        EngineCommand::SetCloseToBackground { enabled } => {
+            engine.set_hands_off(|settings| settings.close_to_background = enabled);
+        }
+        EngineCommand::SetAutoSession { enabled } => {
+            engine.set_hands_off(|settings| settings.auto_session = enabled);
+        }
         EngineCommand::Resync => {
             if let Err(err) = engine.resync() {
                 engine.report(format!("Could not re-sync the audio paths: {err:#}"));
@@ -137,7 +161,9 @@ pub fn spawn_worker(
                 let _ = snapshot_tx.try_send(engine.snapshot());
             };
 
+            let mut auto = AutoSession::new();
             engine.tick();
+            auto.step(&mut engine);
             send(&engine);
             let mut clock = TickClock {
                 last: Instant::now(),
@@ -161,12 +187,19 @@ pub fn spawn_worker(
                         break;
                     }
                     Ok(command) => {
+                        match &command {
+                            EngineCommand::Stop => auto.note_manual_stop(),
+                            EngineCommand::Start => auto.note_manual_start(),
+                            _ => {}
+                        }
                         handle_command(&mut engine, command);
+                        auto.step(&mut engine);
                         clock.mark();
                         send(&engine);
                     }
                     Err(RecvTimeoutError::Timeout) => {
                         engine.tick();
+                        auto.step(&mut engine);
                         clock.mark();
                         send(&engine);
                     }
@@ -178,4 +211,128 @@ pub fn spawn_worker(
             }
         })
         .expect("failed to spawn the Duet engine worker")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::mock::MockBackend;
+    use crate::demo;
+    use crate::model::AppConfig;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    fn spawn_test_worker(
+        mut engine: Engine,
+    ) -> (
+        std::sync::mpsc::Sender<EngineCommand>,
+        async_channel::Receiver<Snapshot>,
+        thread::JoinHandle<()>,
+    ) {
+        engine.tick();
+        let (cmd_tx, cmd_rx) = channel();
+        let (snapshot_tx, snapshot_rx) = async_channel::unbounded();
+        let handle = spawn_worker(engine, cmd_rx, snapshot_tx);
+        (cmd_tx, snapshot_rx, handle)
+    }
+
+    fn wait_for(
+        rx: &async_channel::Receiver<Snapshot>,
+        attempts: usize,
+        mut predicate: impl FnMut(&Snapshot) -> bool,
+    ) -> Snapshot {
+        for _ in 0..attempts {
+            let snapshot = rx
+                .recv_blocking()
+                .expect("worker should send snapshots while running");
+            if predicate(&snapshot) {
+                return snapshot;
+            }
+        }
+        panic!("worker did not reach the expected state within {attempts} snapshots");
+    }
+
+    #[test]
+    fn worker_saves_background_and_auto_session_settings() {
+        let dir = std::env::temp_dir().join(format!(
+            "duet-worker-settings-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("config.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = MockBackend::new(Vec::new());
+        let engine = Engine::new(
+            Box::new(backend),
+            AppConfig::default(),
+            Some(path.clone()),
+            None,
+        );
+        let (cmd_tx, rx, handle) = spawn_test_worker(engine);
+
+        let initial = rx.recv_blocking().unwrap();
+        assert!(!initial.config.hands_off.close_to_background);
+        assert!(!initial.config.hands_off.auto_session);
+
+        cmd_tx
+            .send(EngineCommand::SetCloseToBackground { enabled: true })
+            .unwrap();
+        wait_for(&rx, 4, |snapshot| {
+            snapshot.config.hands_off.close_to_background
+        });
+        cmd_tx
+            .send(EngineCommand::SetAutoSession { enabled: true })
+            .unwrap();
+        let saved = wait_for(&rx, 4, |snapshot| snapshot.config.hands_off.auto_session);
+        assert!(saved.config.hands_off.close_to_background);
+        assert!(!saved.session.running, "no listeners are assigned");
+
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["hands_off"]["close_to_background"], true);
+        assert_eq!(on_disk["hands_off"]["auto_session"], true);
+
+        cmd_tx.send(EngineCommand::Quit).unwrap();
+        drop(cmd_tx);
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_auto_starts_and_respects_manual_stop() {
+        let mut config = demo::config();
+        config.hands_off.auto_session = true;
+        let backend = MockBackend::new(demo::devices());
+        let engine = Engine::new(Box::new(backend), config, None, None);
+        let (cmd_tx, rx, handle) = spawn_test_worker(engine);
+
+        let started = wait_for(&rx, 4, |snapshot| snapshot.session.running);
+        assert!(started.all_listeners_active());
+        assert!(started.config.hands_off.auto_session);
+
+        // A throwaway engine (no config path) remembers the autostart toggle
+        // without writing a real login entry.
+        cmd_tx
+            .send(EngineCommand::SetStartAtLogin { enabled: true })
+            .unwrap();
+        wait_for(&rx, 4, |snapshot| snapshot.config.hands_off.start_at_login);
+
+        cmd_tx.send(EngineCommand::Stop).unwrap();
+        let stopped = wait_for(&rx, 6, |snapshot| !snapshot.session.running);
+        assert!(!stopped.session.running);
+
+        // Further ticks must not restart the session while the headphones
+        // stay connected after a manual End Movie Night.
+        std::thread::sleep(Duration::from_millis(250));
+        cmd_tx.send(EngineCommand::Refresh).unwrap();
+        let after = wait_for(&rx, 4, |_| true);
+        assert!(!after.session.running);
+
+        cmd_tx.send(EngineCommand::Quit).unwrap();
+        drop(cmd_tx);
+        handle.join().unwrap();
+    }
 }

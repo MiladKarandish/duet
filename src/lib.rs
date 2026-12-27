@@ -6,6 +6,7 @@ pub mod cli;
 pub mod config;
 pub mod demo;
 pub mod engine;
+pub mod hands_off;
 pub mod media;
 pub mod model;
 pub mod qr;
@@ -24,5 +25,13 @@ pub mod ui {
         anyhow::bail!(
             "this build of Duet has no GUI; use the command line (`duet status`, `duet start --headless`, `duet doctor`)"
         )
+    }
+
+    pub fn run_background(_demo: bool) -> anyhow::Result<()> {
+        run(false, _demo)
+    }
+
+    pub fn run_play(_file: std::path::PathBuf) -> anyhow::Result<()> {
+        run(false, false)
     }
 }
