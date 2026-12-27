@@ -255,6 +255,16 @@ pub fn autostart_entry(executable: &Path) -> String {
 
 /// Write the autostart entry for `executable` to `path` (atomic replace).
 pub fn write_autostart_file(path: &Path, executable: &Path) -> Result<()> {
+    let executable_text = executable.to_str().ok_or_else(|| {
+        anyhow!(
+            "the Duet executable path is not valid UTF-8 and cannot be used in an autostart entry"
+        )
+    })?;
+    if executable_text.chars().any(char::is_control) {
+        anyhow::bail!(
+            "the Duet executable path contains control characters and cannot be used in an autostart entry"
+        );
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("cannot create {}", parent.display()))?;
@@ -557,6 +567,31 @@ mod tests {
         assert!(!path.exists());
         // Removing a missing entry is fine (idempotent).
         remove_autostart_file(&path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autostart_write_rejects_unsafe_executable_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "duet-autostart-bad-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("autostart").join(AUTOSTART_FILE);
+        // A newline would break the desktop file syntax.
+        assert!(write_autostart_file(&path, Path::new("/opt/bad\nexec")).is_err());
+        assert!(!path.exists());
+        // Non-UTF-8 paths cannot be represented in a UTF-8 desktop file.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"/opt/bad\xff"));
+            assert!(write_autostart_file(&path, non_utf8).is_err());
+            assert!(!path.exists());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

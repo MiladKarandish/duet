@@ -170,9 +170,9 @@ ends the session and exits.
 Open **Hands-off Movie Night…** from the menu for three saved switches:
 
 - **Start Duet at login** writes a standard XDG autostart entry to
-  `~/.config/autostart/io.github.miladkarandish.Duet.desktop` that launches
-  `duet --background` quietly when you log in. Turning the switch off removes
-  the entry.
+  `$XDG_CONFIG_HOME/autostart/io.github.miladkarandish.Duet.desktop` (usually
+  `~/.config/autostart/…`) that launches `duet --background` quietly when you
+  log in. Turning the switch off removes the entry.
 - **Keep running in the background** makes the window's close button hide Duet
   instead of quitting. The session, phone remote and movie keep running; click
   Duet in the app grid or run `duet` again to bring the window back. **Quit
@@ -363,7 +363,7 @@ duet                     Launch the GUI
 duet --demo              Launch the GUI with two simulated headphones (no audio touched)
 duet --background        Launch hidden in the background (used by login autostart)
 duet FILE                Start Movie Night if needed and play FILE in mpv
-duet play FILE           Same as `duet FILE` (used by “Open With Duet”)
+duet play FILE           Same as `duet FILE` (subcommand form)
 duet start               Launch the GUI and start a session immediately
 duet start --headless    Run a session in the foreground until Ctrl+C
 duet start --demo        Launch the GUI in demo mode and start a demo session
@@ -411,9 +411,10 @@ closed.
 ```
 
 The optional `hands_off` block stores the Hands-off Movie Night switches
-(all default to `false` when missing). A corrupt config is never overwritten; Duet reports the parse error instead. A
-config from a newer version is refused. Runtime session state lives separately
-in `$XDG_RUNTIME_DIR/duet/session.json` and is removed when the session ends.
+(all default to `false` when missing). A corrupt config is never overwritten;
+Duet reports the parse error instead. A config from a newer version is
+refused. Runtime session state lives separately in
+`$XDG_RUNTIME_DIR/duet/session.json` and is removed when the session ends.
 
 ## How it works
 

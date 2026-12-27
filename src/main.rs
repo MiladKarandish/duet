@@ -75,9 +75,7 @@ fn main() {
             (Some(Command::Start { headless: false }), None) => duet::ui::run(true, cli.demo),
             (Some(Command::Play { file }), None) => {
                 if cli.demo {
-                    Err(anyhow::anyhow!(
-                        "--demo only works with the GUI (`duet --demo` or `duet start --demo`)"
-                    ))
+                    Err(anyhow::anyhow!("--demo does not play movie files"))
                 } else {
                     duet::ui::run_play(file)
                 }

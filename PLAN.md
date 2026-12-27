@@ -228,7 +228,7 @@ duet                     # launch the GUI
 duet --demo              # GUI with two simulated headphones (no audio touched)
 duet --background        # launch hidden (login autostart)
 duet FILE                # start Movie Night if needed and play FILE in mpv
-duet play FILE           # same, as a subcommand / desktop "Open With" target
+duet play FILE           # same, as a subcommand
 duet start [--headless]  # GUI that starts immediately, or foreground daemon
 duet devices             # list outputs (codec/profile/rate/state)
 duet status              # what is playing where; listeners; delays; health
@@ -452,7 +452,14 @@ Life Note 3i path compensates for the LDAC headset arriving later.
       launched mpv with `--audio-delay=-0.120` from the profile trim, reused
       one mpv for a quoted filename, and closed mpv on End Movie Night.
       Worker integration tests cover persisted settings, auto-start, manual
-      stop suppression, and the no-autostart-file demo guard.
+      stop suppression, and the no-autostart-file demo guard. The engine
+      worker is spawned only after GApplication activates the primary
+      instance, so a secondary `duet` invocation that merely forwards
+      activate/open never ticks the engine or auto-starts a session; this was
+      also re-verified live by reopening a hidden window after a manual End
+      Movie Night (default output and loopbacks stayed untouched) and by
+      requesting a movie while a stop was in flight (it played once the new
+      session came up).
 - [ ] Optional tray icon, systemd user service, desktop-global shortcuts
       (in-app shortcuts and login autostart are done)
 - [ ] Cross-PC "second listener over Wi-Fi" (Snapcast integration)
@@ -489,7 +496,7 @@ page was driven in headless Chrome through Pause → Resume and the player-exit
 case. Added 5 unit tests (mpv IPC fake socket, MPRIS JSON fixtures, name
 cleanup, pause endpoint scoping/errors, no-player state); 90 tests total.
 
-**Hands-off Movie Night validation.** The 109-test suite (107 without the
+**Hands-off Movie Night validation.** The 110-test suite (108 without the
 GUI) includes `hands_off` unit tests for readiness/reasons, auto-start,
 disconnect grace + reconnect, manual-stop suppression/re-arm, partial-session
 hand-off, disabling while running, autostart content/quoting/atomic write/

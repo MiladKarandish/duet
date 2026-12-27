@@ -16,8 +16,7 @@ install -Dm755 target/release/duet "$PREFIX/bin/duet"
 # trailing arguments such as `%f` for "Open With Duet".
 install -d "$PREFIX/share/applications"
 awk -v exe="$PREFIX/bin/duet" '{
-  if ($0 ~ /^Exec=duet( |$)/) sub(/^Exec=duet/, "Exec=" exe);
-  print
+  if ($0 ~ /^Exec=duet( |$)/) print "Exec=" exe substr($0, 10); else print
 }' "data/$APP_ID.desktop" > "$PREFIX/share/applications/$APP_ID.desktop"
 chmod 644 "$PREFIX/share/applications/$APP_ID.desktop"
 install -Dm644 "data/$APP_ID.svg" "$PREFIX/share/icons/hicolor/scalable/apps/$APP_ID.svg"

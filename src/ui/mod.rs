@@ -37,7 +37,7 @@ const APP_ID: &str = "io.github.miladkarandish.Duet";
 const PENDING_TIMEOUT: Duration = Duration::from_secs(4);
 /// Give up waiting for Movie Night to start around a queued movie file after
 /// this long, so a cancelled or stuck start cannot surprise the user later.
-const PENDING_MOVIE_TIMEOUT: Duration = Duration::from_secs(20);
+const PENDING_MOVIE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Small trailing-edge debouncer: callers push values, and only the last value
 /// within `delay` is emitted (on a helper thread, so UI signals never block).
@@ -188,22 +188,46 @@ impl App {
         self.calibration_ui.borrow_mut().take();
     }
 
-    /// Launch a movie on all headphones: start Movie Night if needed and open
-    /// mpv with the current lip-sync offset and private IPC socket.
-    fn request_play_movie(&self, path: PathBuf) {
+    /// True when Duet can launch a movie player; otherwise shows a clear
+    /// explanation and returns false.
+    fn movie_playback_ready(&self) -> bool {
         if self.demo {
             show_alert_on(
                 &self.window,
                 "Demo mode",
                 "Movie files are not played in demo mode — start Duet normally to watch on your headphones.",
             );
+            return false;
+        }
+        if !program_in_path("mpv") {
+            show_alert_on(
+                &self.window,
+                "mpv was not found",
+                "Duet plays movies with mpv. Install mpv with your package manager, then try again.",
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Launch a movie on all headphones: start Movie Night if needed and open
+    /// mpv with the current lip-sync offset and private IPC socket. The launch
+    /// is always confirmed against a fresh engine snapshot, so a request that
+    /// races with a stop still plays once the session is genuinely running.
+    fn request_play_movie(&self, path: PathBuf) {
+        if !self.movie_playback_ready() {
             return;
         }
-        if let Some(snapshot) = self.snapshot() {
-            if snapshot.session.running && snapshot.session.mix_present {
-                self.launch_movie(&path, &snapshot);
-                return;
-            }
+        if !path.exists() {
+            show_alert_on(
+                &self.window,
+                "Movie not found",
+                &format!(
+                    "Duet could not find “{}”. Check the file name and try again.",
+                    path.display()
+                ),
+            );
+            return;
         }
         *self.pending_movie.borrow_mut() = Some((path, Instant::now()));
         self.send(EngineCommand::Start);
@@ -217,7 +241,7 @@ impl App {
                 &self.window,
                 "Could not play the movie",
                 &format!(
-                    "Duet could not start mpv: {err}. Install mpv or press OK and start a movie manually."
+                    "Duet could not start mpv: {err}. Check that mpv is installed and can start, then try again."
                 ),
             );
         }
@@ -277,7 +301,7 @@ impl App {
         enum Pending {
             Wait,
             Launch,
-            Drop,
+            Drop { notify: bool },
         }
         let action = {
             let pending = self.pending_movie.borrow();
@@ -293,17 +317,24 @@ impl App {
                     .is_some_and(|notice| notice.starts_with("Could not start Movie Night"))
             {
                 // Start failed; the notice is already visible on the main window.
-                Pending::Drop
+                Pending::Drop { notify: false }
             } else if requested_at.elapsed() >= PENDING_MOVIE_TIMEOUT {
-                Pending::Drop
+                Pending::Drop { notify: true }
             } else {
                 Pending::Wait
             }
         };
         match action {
             Pending::Wait => {}
-            Pending::Drop => {
+            Pending::Drop { notify } => {
                 self.pending_movie.borrow_mut().take();
+                if notify {
+                    show_alert_on(
+                        &self.window,
+                        "Movie Night did not start",
+                        "Duet could not start Movie Night in time, so the movie was not opened. Check the notices on the main window and try again.",
+                    );
+                }
             }
             Pending::Launch => {
                 if let Some((path, _)) = self.pending_movie.borrow_mut().take() {
@@ -856,6 +887,9 @@ fn send_mpv_play_commands(
 
 /// Pick a movie file and request playing it on all headphones.
 fn choose_movie_for_play(app: &Rc<App>) {
+    if !app.movie_playback_ready() {
+        return;
+    }
     let file_dialog = gtk::FileDialog::builder()
         .title("Choose a movie to play on all headphones")
         .modal(true)
@@ -2354,7 +2388,33 @@ fn run_inner(
 
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<EngineCommand>();
     let (snapshot_tx, snapshot_rx) = async_channel::unbounded::<Snapshot>();
-    let worker_handle = worker::spawn_worker(engine, cmd_rx, snapshot_tx);
+    // Spawn the engine worker only once GApplication activates the primary
+    // instance. A second `duet` / `duet play` process is a remote that only
+    // forwards activate/open over D-Bus: it must never tick, auto-start or
+    // otherwise touch audio while the real app is in charge.
+    let engine_slot = Rc::new(RefCell::new(Some(engine)));
+    let cmd_rx_slot = Rc::new(RefCell::new(Some(cmd_rx)));
+    let worker_handle: Rc<RefCell<Option<std::thread::JoinHandle<()>>>> =
+        Rc::new(RefCell::new(None));
+    let ensure_worker = {
+        let engine_slot = Rc::clone(&engine_slot);
+        let cmd_rx_slot = Rc::clone(&cmd_rx_slot);
+        let worker_handle = Rc::clone(&worker_handle);
+        let snapshot_tx = snapshot_tx.clone();
+        Rc::new(move || {
+            if worker_handle.borrow().is_some() {
+                return;
+            }
+            let Some(engine) = engine_slot.borrow_mut().take() else {
+                return;
+            };
+            let Some(cmd_rx) = cmd_rx_slot.borrow_mut().take() else {
+                return;
+            };
+            let handle = worker::spawn_worker(engine, cmd_rx, snapshot_tx.clone());
+            *worker_handle.borrow_mut() = Some(handle);
+        })
+    };
 
     let application = adw::Application::builder()
         .application_id(APP_ID)
@@ -2369,11 +2429,13 @@ fn run_inner(
         let app_handle = Rc::clone(&app_handle);
         let pending_play = Rc::clone(&pending_play);
         let first_activation = Rc::clone(&first_activation);
+        let ensure_worker = Rc::clone(&ensure_worker);
         // Auto-start only for the first activation of the primary instance.
         // A second `duet start` that merely raises an existing window must not
         // start (and immediately tear down) a session in its own process.
         let auto_start_once = Cell::new(auto_start);
         application.connect_activate(move |app| {
+            ensure_worker();
             let first = first_activation.replace(false);
             let present = !(first && background);
             present_window(
@@ -2396,6 +2458,7 @@ fn run_inner(
         let app_handle = Rc::clone(&app_handle);
         let pending_play = Rc::clone(&pending_play);
         let first_activation = Rc::clone(&first_activation);
+        let ensure_worker = Rc::clone(&ensure_worker);
         // File arguments arrive here, both for a fresh primary instance and
         // when a second `duet play FILE` forwards them to the running one.
         application.connect_open(move |app, files, _hint| {
@@ -2404,6 +2467,7 @@ fn run_inner(
             } else {
                 return;
             }
+            ensure_worker();
             let first = first_activation.replace(false);
             let present = !(first && background);
             present_window(
@@ -2460,8 +2524,11 @@ fn run_inner(
         app.stop_mpv();
     }
 
-    // Make sure the session is torn down before the process exits.
-    let _ = cmd_tx.send(EngineCommand::Quit);
-    let _ = worker_handle.join();
+    // Make sure the session is torn down before the process exits. A remote
+    // invocation never spawned a worker, so there is nothing to stop there.
+    if let Some(handle) = worker_handle.borrow_mut().take() {
+        let _ = cmd_tx.send(EngineCommand::Quit);
+        let _ = handle.join();
+    }
     Ok(())
 }

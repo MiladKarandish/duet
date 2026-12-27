@@ -225,8 +225,9 @@ pub(super) fn show_hands_off_dialog(app: &Rc<App>) {
                         "All assigned headphones are connected — Movie Night is running."
                             .to_string()
                     } else {
-                        "All assigned headphones are connected — Movie Night will start automatically."
-                            .to_string()
+                        // The session may be stopped because of a manual End
+                        // Movie Night, so don't promise an immediate start.
+                        "All assigned headphones are connected — ready for Movie Night.".to_string()
                     }
                 } else {
                     let reasons = unready_reasons(&snapshot.profile, &snapshot.devices);
