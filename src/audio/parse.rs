@@ -184,6 +184,54 @@ pub fn parse_cards(text: &str) -> Vec<RawCard> {
         .collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawSource {
+    pub name: String,
+    pub description: String,
+    pub is_monitor: bool,
+}
+
+/// Parse input sources (microphones, line inputs and loopback monitors) from
+/// `pactl list sources`.
+pub fn parse_sources(text: &str) -> Vec<RawSource> {
+    blocks(text, "Source")
+        .iter()
+        .filter_map(|block| {
+            let block = block.as_str();
+            header_id(block)?;
+            let (fields, props) = parse_fields(block);
+            let name = fields
+                .get("Name")
+                .cloned()
+                .or_else(|| props.get("node.name").cloned())
+                .unwrap_or_default();
+            if name.is_empty() {
+                return None;
+            }
+            let description = fields
+                .get("Description")
+                .cloned()
+                .or_else(|| props.get("device.description").cloned())
+                .unwrap_or_else(|| name.clone());
+            let monitor_of_sink = fields
+                .get("Monitor of Sink")
+                .map(|sink| !sink.is_empty() && sink != "n/a")
+                .unwrap_or(false);
+            let is_monitor = monitor_of_sink
+                || props
+                    .get("device.class")
+                    .map(|class| class == "monitor")
+                    .unwrap_or(false)
+                || name.ends_with(".monitor");
+            Some(RawSource {
+                name,
+                description,
+                is_monitor,
+            })
+        })
+        .collect()
+}
+
 pub fn parse_sink_inputs(text: &str) -> Vec<RawSinkInput> {
     blocks(text, "Sink Input")
         .iter()
@@ -561,6 +609,47 @@ Sink Input #240
         assert_eq!(inputs[1].sink_id, Some(59));
         assert!(inputs[1].mute);
         assert_eq!(inputs[1].app_name(), Some("Firefox"));
+    }
+
+    #[test]
+    fn parses_microphones_and_monitor_sources() {
+        let text = r#"Source #56
+	State: SUSPENDED
+	Name: alsa_output.pci-0000_00_1f.3.analog-stereo.monitor
+	Description: Monitor of Built-in Audio Analog Stereo
+	Monitor of Sink: alsa_output.pci-0000_00_1f.3.analog-stereo
+	Properties:
+		device.class = "monitor"
+		node.name = "alsa_output.pci-0000_00_1f.3.analog-stereo"
+
+Source #57
+	State: SUSPENDED
+	Name: alsa_input.pci-0000_00_1f.3.analog-stereo
+	Description: Built-in Audio Analog Stereo
+	Monitor of Sink: n/a
+	Properties:
+		device.description = "Built-in Audio"
+		device.class = "sound"
+
+Source #1950
+	State: SUSPENDED
+	Name: bluez_output.5C_56_A4_6E_FD_6F.1.monitor
+	Description: Monitor of Soundcore Life Note 3i
+	Monitor of Sink: bluez_output.5C_56_A4_6E_FD_6F.1
+"#;
+        let sources = parse_sources(text);
+        assert_eq!(sources.len(), 3);
+        assert!(sources[0].is_monitor);
+        assert_eq!(
+            sources[0].name,
+            "alsa_output.pci-0000_00_1f.3.analog-stereo.monitor"
+        );
+        assert!(!sources[1].is_monitor);
+        assert_eq!(sources[1].description, "Built-in Audio Analog Stereo");
+        assert!(sources[2].is_monitor);
+        assert_eq!(sources[2].name, "bluez_output.5C_56_A4_6E_FD_6F.1.monitor");
+        assert!(parse_sources("").is_empty());
+        assert!(parse_sources("Source #9\n\tState: RUNNING\n").is_empty());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 mod calibrate;
 mod card;
 mod hands_off_ui;
+mod measure_ui;
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -122,6 +123,8 @@ struct App {
     remote: RefCell<Option<RemoteServer>>,
     /// The open flash-&-click calibration wizard, if any.
     calibration_ui: RefCell<Option<Rc<calibrate::CalibrationUi>>>,
+    /// The open microphone/loopback latency measurement dialog, if any.
+    measure_ui: RefCell<Option<Rc<measure_ui::MeasureUi>>>,
     /// Movie file waiting for an engine start before mpv is launched, with
     /// the time the request was made.
     pending_movie: RefCell<Option<(PathBuf, Instant)>>,
@@ -211,6 +214,18 @@ impl App {
 
     fn clear_calibration_ui(&self) {
         self.calibration_ui.borrow_mut().take();
+    }
+
+    fn measure_ui(&self) -> Option<Rc<measure_ui::MeasureUi>> {
+        self.measure_ui.borrow().clone()
+    }
+
+    fn set_measure_ui(&self, ui: Rc<measure_ui::MeasureUi>) {
+        *self.measure_ui.borrow_mut() = Some(ui);
+    }
+
+    fn clear_measure_ui(&self) {
+        self.measure_ui.borrow_mut().take();
     }
 
     /// True when Duet can launch a movie player; otherwise shows a clear
@@ -1836,6 +1851,10 @@ fn build_app(
     item_calibrate.set_tooltip_text(Some(
         "Line each listener's click up with a flashing screen and save their delay",
     ));
+    let item_measure = menu_item("audio-input-microphone-symbolic", "Measure Latency…");
+    item_measure.set_tooltip_text(Some(
+        "Measure each headphone's real arrival time with a microphone or loopback input",
+    ));
     let item_hands_off = menu_item("preferences-system-symbolic", "Hands-off Movie Night…");
     item_hands_off.set_tooltip_text(Some(
         "Start at login, keep running in the background, and start with your headphones",
@@ -1853,6 +1872,7 @@ fn build_app(
     menu_box.append(&item_resync);
     menu_box.append(&item_sync);
     menu_box.append(&item_calibrate);
+    menu_box.append(&item_measure);
     menu_box.append(&item_hands_off);
     menu_box.append(&sep2);
     menu_box.append(&item_about);
@@ -1917,6 +1937,7 @@ fn build_app(
         },
         remote: RefCell::new(None),
         calibration_ui: RefCell::new(None),
+        measure_ui: RefCell::new(None),
         pending_movie: RefCell::new(None),
         quitting: Cell::new(false),
         mpv: RefCell::new(None),
@@ -2060,6 +2081,14 @@ fn build_app(
         item_play_movie.connect_clicked(move |_| {
             popover.popdown();
             choose_movie_for_play(&app);
+        });
+    }
+    {
+        let app = Rc::clone(&app);
+        let popover = menu_popover.clone();
+        item_measure.connect_clicked(move |_| {
+            popover.popdown();
+            measure_ui::show_measure_dialog(&app);
         });
     }
     {
@@ -2302,6 +2331,16 @@ fn present_window(
         let app = Rc::clone(&app);
         let _ = glib::timeout_add_local(Duration::from_millis(900), move || {
             calibrate::show_calibration_dialog(&app);
+            glib::ControlFlow::Break
+        });
+    }
+
+    // Development / documentation helper: open the microphone measurement
+    // dialog shortly after launch (DUET_OPEN_MEASURE=1).
+    if std::env::var_os("DUET_OPEN_MEASURE").is_some() {
+        let app = Rc::clone(&app);
+        let _ = glib::timeout_add_local(Duration::from_millis(900), move || {
+            measure_ui::show_measure_dialog(&app);
             glib::ControlFlow::Break
         });
     }

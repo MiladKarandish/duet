@@ -42,6 +42,12 @@ built natively on PipeWire with a calm GTK4 / libadwaita interface.
   until their click lands on the flash. Delays save straight to the profile and
   the player offset updates automatically. Works for 1–4 listeners and starts
   Movie Night temporarily if needed.
+- **Measured latency calibration** — **Measure Latency…** plays a short chirp
+  through each headphone in turn and records it with a microphone, line input
+  or physical loopback. It measures the relative arrival gaps automatically and
+  recommends per-listener Sync delays (5 ms steps, max 600 ms) that you can
+  apply in one click. Absolute audio-vs-picture offset stays with Lip Sync and
+  the by-ear calibration.
 - **Play Movie on All Headphones** — **Play Movie on All Headphones…** in the
   menu asks for a movie file, starts Movie Night if needed, and opens mpv with
   `--audio-delay` already derived from the slowest headphone path (plus your
@@ -88,7 +94,7 @@ built natively on PipeWire with a calm GTK4 / libadwaita interface.
 |---|---|
 | PipeWire (`pipewire`, `pipewire-pulse`) | 1.2+ — tested on 1.6.2 |
 | WirePlumber | 0.5+ |
-| Command-line tools | `pactl`, `pw-cli`, `pw-dump`, `pw-loopback`, `pw-play` (`pulseaudio-utils` + PipeWire tools) |
+| Command-line tools | `pactl`, `pacat`, `parec`, `pw-cli`, `pw-dump`, `pw-loopback`, `pw-play` (`pulseaudio-utils` + PipeWire tools) |
 | `mpv` (for movie playback) | **Play Movie on All Headphones…** launches mpv with the computed lip-sync offset; without mpv Duet explains how to install it |
 | BlueZ D-Bus (`busctl`, optional) | Reads the Bluetooth transport delay used by the Lip Sync dialog; without it Duet assumes 150 ms for Bluetooth |
 | Build only | Rust **1.92+**, GTK 4.12+, libadwaita 1.5+ development packages |
@@ -148,7 +154,8 @@ GitHub Release.
 3. Hit **Test tone** and tune each listener's **Sync delay** until the ticks
    land together. Bluetooth usually lags a little; wiring one listener makes
    syncing easy (delay the wired side). For a guided by-ear check against a
-   visual flash, use **Calibrate Sync…** (see below).
+   visual flash, use **Calibrate Sync…**, or for an automatic relative
+   measurement with a microphone/loopback, use **Measure Latency…** (see below).
 4. Play your movie — click **Play Movie on All Headphones…** in the menu (or
    open a video file with **Open With → Duet**) and Duet starts Movie Night if
    needed, then launches mpv with the right lip-sync offset. Each person sets
@@ -300,6 +307,33 @@ target each time means re-running calibration stays stable instead of creeping.
 
 <p align="center">
   <img src="screenshots/calibrate.png" alt="Duet Calibrate Sync dialog with flash stage and per-listener delay sliders" width="560">
+</p>
+
+### Measured latency
+
+**Measure Latency…** in the menu measures how much earlier or later each
+headphone actually arrives, using a microphone or loopback input instead of
+your ears.
+
+1. Connect and assign every listener's headphone. Choose an input under
+   **Listen with**: a microphone or line input (including a physical loopback
+   cable) is best; a PipeWire/PulseAudio monitor source measures only the
+   software path, not Bluetooth transport latency.
+2. Place the microphone where it can hear all the headphones, keep the room
+   quiet, set a comfortable volume and press **Measure**. Duet plays three
+   short chirps directly to each headphone in turn and records them.
+3. Results show how many milliseconds earlier each headphone arrives than the
+   slowest one and a suggested **Sync delay** (rounded to 5 ms, capped at
+   600 ms). Press **Apply delays** to replace the current profile's
+   per-listener Sync delays; changes are saved immediately.
+4. This is a *relative* measurement: microphone, capture and playback
+   buffering are common to every click and cancel out. It cannot see the
+   video, so absolute audio-vs-picture offset still comes from reported
+   Bluetooth latency plus Lip Sync trim or the by-ear flash-&-click
+   calibration.
+
+<p align="center">
+  <img src="screenshots/measure.png" alt="Duet Measure Latency dialog with input source selector" width="540">
 </p>
 
 ### Phone remote
@@ -481,10 +515,12 @@ src/audio/pipewire.rs real backend (pactl, pw-cli, pw-dump, pw-loopback, pw-play
 src/audio/mock.rs     in-memory backend for engine tests and --demo
 src/engine.rs         session state machine (start/stop/reconcile/health)
 src/hands_off.rs      autostart entry + automatic headphone session lifecycle
+src/measure.rs        microphone/loopback chirp measurement + delay recommendations
 src/tone.rs           generated sync test tone + calibration click track (WAV)
 src/worker.rs         engine worker thread bridging UI ↔ engine
 src/ui/               GTK4/libadwaita window, listener cards, dialogs, CSS
 src/ui/calibrate.rs   flash-&-click sync calibration wizard
+src/ui/measure_ui.rs  microphone/loopback latency measurement dialog
 src/ui/hands_off_ui.rs  Hands-off Movie Night settings dialog
 src/demo.rs           simulated headphones for `duet --demo`
 data/                 desktop entry, icon, AppStream metainfo
@@ -499,12 +535,14 @@ data/                 desktop entry, icon, AppStream metainfo
   session actions (start/end Movie Night, pause/resume) and read-only
   readiness/status. Keep it private to your network. It is off by default and
   links die when you turn it off or quit Duet.
-- A microphone/loopback **measured** latency pass beyond the by-ear
-  flash-&-click wizard, an optional tray icon, desktop-global hotkeys and a
-  cross-PC bridge are planned (see [PLAN.md](PLAN.md)); voice effects are out
-  of scope for now. Login autostart and background running are available via
-  **Hands-off Movie Night**; reopen a hidden window from the app grid or by
-  running `duet`.
+- **Measure Latency…** provides a relative microphone/loopback measurement;
+  because the microphone cannot see the video, absolute audio-vs-picture
+  offset still relies on reported Bluetooth latency, Lip Sync trim and the
+  by-ear flash-&-click wizard. An optional tray icon, desktop-global hotkeys
+  and a cross-PC bridge are still planned (see [PLAN.md](PLAN.md)); voice
+  effects are out of scope for now. Login autostart and background running are
+  available via **Hands-off Movie Night**; reopen a hidden window from the app
+  grid or by running `duet`.
 - The lip-sync recommendation is only as good as the latency the headset
   reports and the by-ear calibration; wired outputs need no correction and
   Bluetooth headsets without a report fall back to 150 ms.

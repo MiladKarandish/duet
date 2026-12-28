@@ -7,6 +7,7 @@ pub mod config;
 pub mod demo;
 pub mod engine;
 pub mod hands_off;
+pub mod measure;
 pub mod media;
 pub mod model;
 pub mod qr;

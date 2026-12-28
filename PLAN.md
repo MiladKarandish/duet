@@ -129,8 +129,14 @@ stays device-agnostic.
   gives the VLC Track Synchronization value. When no latency is reported for a
   Bluetooth output, Duet assumes 150 ms and says so. The **Calibrate Sync…**
   wizard adds a by-ear flash-&-click calibration against each listener's own
-  delay slider; a microphone/loopback-measured latency pass remains future
-  work.
+  delay slider. **Measure Latency…** adds a relative microphone/loopback
+  measurement: a persistent playback stream is moved across each assigned
+  headphone sink while short linear-chirp clicks are recorded from a chosen
+  input source; normalized matched filtering locates each chirp, and median
+  arrival gaps produce recommended per-listener delays (5 ms steps, capped at
+  600 ms). Microphone/capture/playback constants cancel out, so this improves
+  relative sync; absolute audio-vs-picture offset still comes from reported
+  link latency, Lip Sync trim and the by-ear wizard.
 - **Drift:** PipeWire resamples non-clock-driving sinks to the graph clock;
   loopback delay stays constant. A "re-sync" action restarts the loopbacks if
   drift is ever audible.
@@ -262,9 +268,11 @@ src/
     mock.rs          in-memory backend for engine tests and demo mode
   engine.rs          session state machine: start/stop/reconcile/health
   hands_off.rs       XDG autostart entry + AutoSession headphone lifecycle
+  measure.rs         chirp measurement (pacat/parec), matched filter, delays
   tone.rs            WAV generator (sync ticks)
   worker.rs          engine worker thread; command channel + snapshot channel
   ui/                GTK4/libadwaita front-end (window, listener cards, dialogs, CSS)
+  ui/measure_ui.rs   microphone/loopback latency measurement dialog
   ui/hands_off_ui.rs Hands-off Movie Night settings dialog
   cli.rs             CLI rendering + command handlers
 data/                .desktop, app icon, AppStream metainfo
@@ -379,6 +387,16 @@ Life Note 3i path compensates for the LDAC headset arriving later.
 - [x] “Re-sync Audio” (menu + `Ctrl+R`) restarts both loopback paths
 - [x] In-app shortcuts: `Ctrl+Return` toggle session, `Ctrl+T` test tone,
       `Ctrl+L` Lip Sync dialog
+- [x] **Measure Latency…** microphone/loopback relative calibration: input
+      source picker (microphones first, monitors labeled), requires every
+      listener's assigned headphone connected, plays three chirps directly to
+      each headphone sink via one moved persistent `pacat` stream, captures
+      with `parec`, detects chirps by normalized matched filtering (polarity
+      independent, noise tolerant) and reports each headphone's gap vs the
+      slowest plus a suggested 5 ms-step Sync delay (capped at 600 ms).
+      Applying replaces profile delays through the normal engine command
+      queue; closing/cancelling kills `pacat`/`parec` cleanly. Pure DSP,
+      parsing, recommendation and analysis tests are included.
 - [x] Flash-&-click calibration wizard: full **Calibrate Sync…** dialog with
       a high-contrast flash stage and a 45-click low-latency (`pw-play
       --latency 20ms`) click track. Schedule offset derives from reported link
@@ -521,7 +539,21 @@ Note 3i showed `Waiting for: Life Note 3i's headphone` with the auto-start note
 and reconnecting auto-restarted the session. The phone and remote-dialog
 screenshots were refreshed; the real config and volumes were untouched.
 
-**Hands-off Movie Night validation.** The 113-test suite (111 without the
+**Measured latency validation.** Unit tests cover source parsing (mic vs
+monitor), chirp synthesis, noise/inverted-polarity chirp detection, median
+analysis of repeated clicks, recommendation rounding/capping and rejection of
+missing/inconsistent clicks. A live end-to-end run used two virtual output
+sinks—Fast Path direct and Slow Path routed through a `pw-loopback` with an
+artificial **120 ms** delay—and `measure_mix.monitor` as the input. The
+dialog measured **123 ms** earlier and recommended **125 ms** (nearest 5 ms)
+for Fast Path and 0 ms for Slow Path; Apply delays wrote those values into the
+temporary profile. Closing the dialog mid-measurement killed `pacat`/`parec`
+and left the app running. Virtual sinks/loopbacks and the temporary config
+were removed afterwards; the real profile and audio defaults were untouched.
+Relevant `pacat`/`parec` source paths were also verified (microphone sources
+sort before monitors; monitors are labeled as software-path-only).
+
+**Hands-off Movie Night validation.** The 119-test suite (117 without the
 GUI) includes `hands_off` unit tests for readiness/reasons, auto-start,
 transient-failure retry, disconnect grace + reconnect, manual-stop
 suppression/re-arm, partial-session hand-off, disabling while running,
