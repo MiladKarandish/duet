@@ -1,5 +1,6 @@
 //! Optional phone remote: a tiny HTTP server on the local network that lets
-//! each listener control their own volume, mute and sync delay from a phone.
+//! each listener control their own volume, mute and sync delay from a phone,
+//! see live headphone readiness, and start or end Movie Night.
 //!
 //! Design choices:
 //! - **Off by default.** Nothing listens until the user turns it on; closing
@@ -10,10 +11,11 @@
 //! - **Strict, small HTTP surface.** Only a handful of fixed routes exist, with
 //!   bounded request/header sizes and I/O timeouts. The per-listener page is
 //!   embedded (no external assets) and only calls same-origin JSON endpoints.
-//! - **Own controls only.** A token identifies one listener and can change
-//!   only that listener's volume, mute and delay. Pause/resume is the one
-//!   shared action (every listener's phone controls the same playing media) and there is
-//!   no API for changing devices, profiles or master volume.
+//! - **Own controls + shared session.** A token identifies one listener and
+//!   can change only that listener's volume, mute and delay. Shared actions
+//!   (any valid listener link) are pause/resume and starting or ending
+//!   Movie Night, plus read-only headphone readiness and listener state.
+//!   There is no API for changing devices, profiles or master volume.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -93,6 +95,15 @@ struct ListenerState {
 struct RemoteState {
     profile: String,
     running: bool,
+    /// True when every listener has an assigned headphone connected.
+    ready: bool,
+    /// Human-readable blockers while `ready` is false.
+    waiting_for: Vec<String>,
+    /// True when at least one assigned headphone is connected (manual start
+    /// is allowed with partial headphones, matching the desktop button).
+    can_start: bool,
+    /// Whether Hands-off Movie Night auto-start is enabled.
+    auto_session: bool,
     listeners: HashMap<String, ListenerState>,
 }
 
@@ -143,9 +154,31 @@ impl Shared {
             listeners.insert(listener.id.clone(), data);
             order.push(listener.id.clone());
         }
+        let ready = crate::hands_off::headphones_ready(&snapshot.profile, &snapshot.devices);
+        let waiting_for = if ready {
+            Vec::new()
+        } else {
+            crate::hands_off::unready_reasons(&snapshot.profile, &snapshot.devices)
+        };
+        let any_connected = snapshot.profile.listeners.iter().any(|listener| {
+            listener
+                .device
+                .as_deref()
+                .map(|device| {
+                    snapshot
+                        .devices
+                        .iter()
+                        .any(|candidate| candidate.sink_name == device)
+                })
+                .unwrap_or(false)
+        });
         self.state = RemoteState {
             profile: snapshot.profile.name.clone(),
             running: snapshot.session.running,
+            ready,
+            waiting_for,
+            can_start: any_connected,
+            auto_session: snapshot.config.hands_off.auto_session,
             listeners,
         };
         self.order = order;
@@ -704,9 +737,9 @@ fn route(
         ("POST", ["api", token, "mute"]) => post_mute(request, shared, cmd_tx, token),
         ("POST", ["api", token, "delay"]) => post_delay(request, shared, cmd_tx, token),
         ("POST", ["api", token, "pause"]) => post_pause(request, shared, media, token),
-        (_, ["api", _, "state" | "volume" | "mute" | "delay" | "pause"]) | (_, ["r", _]) => {
-            Response::error(405)
-        }
+        ("POST", ["api", token, "session"]) => post_session(request, shared, cmd_tx, token),
+        (_, ["api", _, "state" | "volume" | "mute" | "delay" | "pause" | "session"])
+        | (_, ["r", _]) => Response::error(405),
         _ => Response::error(404),
     }
 }
@@ -719,37 +752,33 @@ fn valid_token(shared: &Mutex<Shared>, token: &str) -> bool {
 }
 
 fn state_json(shared: &Mutex<Shared>, media: &dyn MediaControl, token: &str) -> Option<Value> {
-    let fields = {
+    let (state, listener) = {
         let shared = lock(shared);
         if token.is_empty() || token.len() > MAX_TOKEN_LEN {
             return None;
         }
         let id = shared.id_for_token(token)?;
-        let listener = shared.state.listeners.get(id)?;
-        (
-            shared.state.profile.clone(),
-            shared.state.running,
-            listener.name.clone(),
-            listener.volume,
-            listener.muted,
-            listener.delay_ms,
-            listener.status.clone(),
-            listener.active,
-        )
+        let listener = shared.state.listeners.get(id)?.clone();
+        (shared.state.clone(), listener)
     };
-    let (profile, running, name, volume, muted, delay_ms, status, active) = fields;
+    // Query the media player after releasing the shared lock (busctl/mpv IPC
+    // can take a moment).
     let playback = media.status();
     Some(json!({
         "app": "Duet",
-        "profile": profile,
-        "running": running,
-        "name": name,
-        "volume": volume,
-        "muted": muted,
-        "delay_ms": delay_ms,
+        "profile": state.profile,
+        "running": state.running,
+        "ready": state.ready,
+        "waiting_for": state.waiting_for,
+        "can_start": state.can_start,
+        "auto_session": state.auto_session,
+        "name": listener.name,
+        "volume": listener.volume,
+        "muted": listener.muted,
+        "delay_ms": listener.delay_ms,
         "delay_max_ms": MAX_DELAY_MS,
-        "status": status,
-        "active": active,
+        "status": listener.status,
+        "active": listener.active,
         "can_pause": playback.can_pause,
         "paused": playback.paused,
         "player": playback.player,
@@ -847,6 +876,54 @@ fn post_delay(
             delay_ms: payload.delay_ms,
         },
     )
+}
+
+#[derive(Deserialize)]
+struct SessionPayload {
+    running: bool,
+}
+
+fn post_session(
+    request: &Request,
+    shared: &Mutex<Shared>,
+    cmd_tx: &Sender<EngineCommand>,
+    token: &str,
+) -> Response {
+    if authorized_id(shared, token).is_none() {
+        return Response::error(404);
+    }
+    if !request.is_json() {
+        return Response::error(415);
+    }
+    let Ok(payload) = serde_json::from_slice::<SessionPayload>(&request.body) else {
+        return Response::error(400);
+    };
+    let (running, can_start) = {
+        let shared = lock(shared);
+        (shared.state.running, shared.state.can_start)
+    };
+    if payload.running {
+        if running {
+            // Already running: idempotent, no engine command needed.
+            return Response::json(200, json!({ "ok": true, "running": true }));
+        }
+        if !can_start {
+            return Response::json(409, json!({ "error": "no headphones are connected" }));
+        }
+        if cmd_tx.send(EngineCommand::Start).is_err() {
+            return Response::error(503);
+        }
+    } else {
+        if !running {
+            // Do not send Stop when already stopped: a redundant Stop would
+            // count as a manual stop and suppress Hands-off auto-start.
+            return Response::json(200, json!({ "ok": true, "running": false }));
+        }
+        if cmd_tx.send(EngineCommand::Stop).is_err() {
+            return Response::error(503);
+        }
+    }
+    Response::json(200, json!({ "ok": true, "running": payload.running }))
 }
 
 fn post_pause(
@@ -1102,6 +1179,8 @@ mod tests {
         assert_eq!(status, 200);
         assert!(body.contains("id=\"volume\""));
         assert!(body.contains("id=\"delay\""));
+        assert!(body.contains("id=\"session-toggle\""));
+        assert!(body.contains("id=\"readiness\""));
         let (status, _, _) = http(addr, "GET", "/r/not-a-token", None, b"");
         assert_eq!(status, 404);
         let (status, _, _) = http(addr, "GET", "/r/", None, b"");
@@ -1124,6 +1203,10 @@ mod tests {
         assert_eq!(state["can_pause"], true);
         assert_eq!(state["paused"], false);
         assert_eq!(state["player"], "mpv");
+        assert_eq!(state["ready"], false);
+        assert_eq!(state["can_start"], false);
+        assert_eq!(state["auto_session"], false);
+        assert_eq!(state["waiting_for"].as_array().unwrap().len(), 2);
         let (_, _, body_b) = http(addr, "GET", &format!("/api/{token_b}/state"), None, b"");
         let state_b: Value = serde_json::from_str(&body_b).unwrap();
         assert_eq!(state_b["name"], "Sara");
@@ -1423,6 +1506,207 @@ mod tests {
         for worker in workers {
             worker.join().unwrap();
         }
+    }
+
+    #[test]
+    fn session_endpoint_reports_readiness_and_starts_and_stops_movie_night() {
+        let server_snapshot = test_snapshot(false, 70, 140);
+        let (tx, rx) = mpsc::channel();
+        let server = RemoteServer::start_on(
+            tx,
+            &server_snapshot,
+            "127.0.0.1:0",
+            "127.0.0.1",
+            Arc::new(FakeMedia::playing("mpv")),
+        )
+        .unwrap();
+        let links = server.links();
+        let addr = server_addr(&links);
+        let token_a = links[0].url.rsplit('/').next().unwrap().to_string();
+        let token_b = links[1].url.rsplit('/').next().unwrap().to_string();
+
+        // Nothing assigned/connected yet: readiness explains both listeners.
+        let (_, _, body) = http(addr, "GET", &format!("/api/{token_a}/state"), None, b"");
+        let state: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(state["running"], false);
+        assert_eq!(state["ready"], false);
+        assert_eq!(state["can_start"], false);
+        assert_eq!(state["auto_session"], false);
+        assert_eq!(
+            state["waiting_for"],
+            json!([
+                "Milad (no headphone assigned)",
+                "Sara (no headphone assigned)"
+            ])
+        );
+
+        // Asking to start without any connected assigned headphone is refused
+        // without touching the engine.
+        let (status, _, body) = http(
+            addr,
+            "POST",
+            &format!("/api/{token_a}/session"),
+            Some("application/json"),
+            br#"{"running":true}"#,
+        );
+        assert_eq!(status, 409);
+        let reply: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(reply["error"], "no headphones are connected");
+        assert!(rx.try_recv().is_err());
+
+        // Partial readiness: one assigned headphone connected allows a manual
+        // partial start, while readiness still names the missing one.
+        let devices = crate::demo::devices();
+        let mut partial = test_snapshot(false, 70, 140);
+        partial.config.hands_off.auto_session = true;
+        partial.profile.listeners[0].device = Some(devices[0].sink_name.clone());
+        partial.profile.listeners[1].device = Some(devices[1].sink_name.clone());
+        partial.devices = vec![devices[0].clone()];
+        server.update_from_snapshot(&partial);
+        let (_, _, body) = http(addr, "GET", &format!("/api/{token_a}/state"), None, b"");
+        let state: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(state["ready"], false);
+        assert_eq!(state["can_start"], true);
+        assert_eq!(state["auto_session"], true);
+        assert_eq!(state["waiting_for"], json!(["Sara's headphone"]));
+
+        // Start from listener A's token.
+        let (status, _, body) = http(
+            addr,
+            "POST",
+            &format!("/api/{token_a}/session"),
+            Some("application/json"),
+            br#"{"running":true}"#,
+        );
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["running"], true);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            EngineCommand::Start
+        ));
+
+        // Both headphones connected and session running.
+        let mut running = test_snapshot(true, 70, 140);
+        running.config.hands_off.auto_session = true;
+        running.profile.listeners[0].device = Some(devices[0].sink_name.clone());
+        running.profile.listeners[1].device = Some(devices[1].sink_name.clone());
+        running.devices = devices.clone();
+        server.update_from_snapshot(&running);
+        let (_, _, body) = http(addr, "GET", &format!("/api/{token_b}/state"), None, b"");
+        let state: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(state["running"], true);
+        assert_eq!(state["ready"], true);
+        assert_eq!(state["can_start"], true);
+        assert_eq!(state["waiting_for"], json!([]));
+
+        // Start is idempotent while already running (no duplicate command).
+        let (status, _, body) = http(
+            addr,
+            "POST",
+            &format!("/api/{token_b}/session"),
+            Some("application/json"),
+            br#"{"running":true}"#,
+        );
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(reply["running"], true);
+        assert!(rx.try_recv().is_err());
+
+        // End from the other listener's token.
+        let (status, _, body) = http(
+            addr,
+            "POST",
+            &format!("/api/{token_b}/session"),
+            Some("application/json"),
+            br#"{"running":false}"#,
+        );
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(reply["running"], false);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            EngineCommand::Stop
+        ));
+
+        // Once stopped, End is idempotent and sends no redundant Stop (which
+        // would suppress Hands-off auto-start).
+        server.update_from_snapshot(&partial);
+        let (status, _, body) = http(
+            addr,
+            "POST",
+            &format!("/api/{token_a}/session"),
+            Some("application/json"),
+            br#"{"running":false}"#,
+        );
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(reply["running"], false);
+        assert!(rx.try_recv().is_err());
+
+        // Rejected session requests never reach the engine.
+        for (expected, method, path, content_type, body) in [
+            (
+                404,
+                "POST",
+                "/api/nope/session".to_string(),
+                Some("application/json"),
+                &br#"{"running":true}"#[..],
+            ),
+            (405, "GET", format!("/api/{token_a}/session"), None, b"{}"),
+            (
+                415,
+                "POST",
+                format!("/api/{token_a}/session"),
+                None,
+                &br#"{"running":true}"#[..],
+            ),
+            (
+                415,
+                "POST",
+                format!("/api/{token_a}/session"),
+                Some("application/x-www-form-urlencoded"),
+                &br#"{"running":true}"#[..],
+            ),
+            (
+                400,
+                "POST",
+                format!("/api/{token_a}/session"),
+                Some("application/json"),
+                b"not json",
+            ),
+            (
+                400,
+                "POST",
+                format!("/api/{token_a}/session"),
+                Some("application/json"),
+                br#"{"running":"yes"}"#,
+            ),
+            (
+                400,
+                "POST",
+                format!("/api/{token_a}/session"),
+                Some("application/json"),
+                b"{}",
+            ),
+        ] {
+            let (status, _, _) = http(addr, method, &path, content_type, body);
+            assert_eq!(status, expected, "{method} {path}");
+        }
+        assert!(rx.try_recv().is_err());
+
+        // A closed engine command channel is reported as unavailable.
+        drop(rx);
+        server.update_from_snapshot(&partial);
+        let (status, _, _) = http(
+            addr,
+            "POST",
+            &format!("/api/{token_a}/session"),
+            Some("application/json"),
+            br#"{"running":true}"#,
+        );
+        assert_eq!(status, 503);
     }
 
     #[test]

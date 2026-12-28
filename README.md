@@ -58,9 +58,10 @@ built natively on PipeWire with a calm GTK4 / libadwaita interface.
   saved in the profile and apply to new streams automatically.
 - **Phone remote** — **Phone Remote…** in the menu shows a private QR code for
   each listener. They scan it with a phone on the same Wi‑Fi (no app to
-  install) to control their own volume, mute and sync delay, and to pause or
-  resume the movie together. Off by default; fresh links are generated every
-  time it is switched on.
+  install) to see live headphone readiness, start or end Movie Night from the
+  couch, control their own volume, mute and sync delay, and pause or resume
+  the movie together. Off by default; fresh links are generated every time it
+  is switched on.
 - **Auto-reconnect** — if a headset drops and comes back, its path is restored
   with the saved volume and delay. If the Duet output vanishes (PipeWire
   restart), the session rebuilds itself.
@@ -310,36 +311,44 @@ is needed.
 1. Open **Phone Remote…** from the menu and switch **Phone remote** on.
 2. Duet shows one card per listener with a QR code and link. Each listener
    scans their own code with the phone camera, or opens the copied link.
-3. The page shows that listener's name and live status, with big touch
-   controls for **Volume**, **Mute** and **Sync delay** (slider plus ±5 ms
-   buttons). Changes apply immediately; if Movie Night is not running, they are
-   saved in the profile for the next start.
-4. A **Playback** card at the top has a **Pause / Resume** button and shows
-   which player it found. Pause is shared: any listener's phone pauses or resumes the
-   same movie for everyone. Duet controls a movie launched from its
-   **Lip Sync… → Open movie in mpv…** directly over mpv's private IPC socket;
-   for other players it uses MPRIS (VLC, Firefox, Chrome/Chromium, Spotify,
-   …). If no controllable player is playing or paused, the button is disabled
-   and says so.
-5. Turn the switch off, or quit Duet, to stop the server and revoke every link.
+3. A **Movie Night** card at the top shows live readiness (**All headphones
+   ready** or **Waiting for: …**), the current state, and a **Start / End Movie
+   Night** button. Start is shared just like pause: any listener's phone can
+   start or end the same session for everyone. End is a manual stop (so
+   Hands-off auto-start waits for a reconnect or a manual Start). When
+   auto-start is on and headphones are missing, the card explains that Movie
+   Night will begin once they connect.
+4. Below it, the page shows that listener's name and live status, with big
+   touch controls for **Volume**, **Mute** and **Sync delay** (slider plus
+   ±5 ms buttons). Changes apply immediately; if Movie Night is not running,
+   they are saved in the profile for the next start.
+5. A **Playback** card has a **Pause / Resume** button and shows which player
+   it found. Pause is shared: any listener's phone pauses or resumes the same
+   movie for everyone. Duet controls a movie launched from its **Lip Sync… →
+   Open movie in mpv…** directly over mpv's private IPC socket; for other
+   players it uses MPRIS (VLC, Firefox, Chrome/Chromium, Spotify, …). If no
+   controllable player is playing or paused, the button is disabled and says
+   so.
+6. Turn the switch off, or quit Duet, to stop the server and revoke every link.
 
 How it works: the remote is a small HTTP server inside Duet that only starts
 when you switch it on. It binds an ephemeral port on this computer, serves an
-embedded mobile page (no external assets), and talks to the engine's command
-queue for per-listener volume/mute/delay and to the active media player for
-shared pause/resume. Each listener's link carries a fresh random 128-bit token
-made when you enable the remote; tokens are replaced on every enable and never
-written to disk. Because the port and tokens are new each time, phone links
-change every time you switch the remote off and on again — just re-scan. The
-phone must be on the same Wi‑Fi/Ethernet network and the router must allow
-devices to talk to each other (guest networks / AP isolation can block this).
-Links use plain HTTP on your local network, so treat them as private to that
-network and only enable the remote on networks you trust.
+embedded mobile page (no external assets), talks to the engine's command queue
+for per-listener volume/mute/delay and shared session start/end, and to the
+active media player for shared pause/resume. Each listener's link carries a
+fresh random 128-bit token made when you enable the remote; tokens are
+replaced on every enable and never written to disk. Because the port and
+tokens are new each time, phone links change every time you switch the remote
+off and on again — just re-scan. The phone must be on the same Wi‑Fi/Ethernet
+network and the router must allow devices to talk to each other (guest networks
+/ AP isolation can block this). Links use plain HTTP on your local network, so
+treat them as private to that network and only enable the remote on networks
+you trust.
 
 <p align="center">
   <img src="screenshots/remote.png" alt="Duet Phone Remote dialog with a QR code per listener" width="540">
   <br>
-  <img src="screenshots/remote-phone.png" alt="Phone page with Playback pause, Volume and Sync delay controls" width="250">
+  <img src="screenshots/remote-phone.png" alt="Phone page with Movie Night readiness/start/end, Playback pause, Volume and Sync delay controls" width="250">
 </p>
 
 ## Keyboard shortcuts
@@ -486,9 +495,10 @@ data/                 desktop entry, icon, AppStream metainfo
 - Bluetooth audio adds ~100–300 ms of latency; relative sync is solved here,
   absolute A/V lip-sync still needs the player-side offset described above.
 - The **phone remote** is local-network HTTP without TLS: a listener's link is
-  a bearer token for that listener's volume, mute and delay only, and should be
-  kept private to your network. It is off by default and links die when you
-  turn it off or quit Duet.
+  a bearer token for that listener's volume, mute and delay plus the shared
+  session actions (start/end Movie Night, pause/resume) and read-only
+  readiness/status. Keep it private to your network. It is off by default and
+  links die when you turn it off or quit Duet.
 - A microphone/loopback **measured** latency pass beyond the by-ear
   flash-&-click wizard, an optional tray icon, desktop-global hotkeys and a
   cross-PC bridge are planned (see [PLAN.md](PLAN.md)); voice effects are out

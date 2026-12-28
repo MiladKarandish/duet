@@ -67,15 +67,13 @@ h1 { margin: 0; font-size: 30px; line-height: 1.12; letter-spacing: -0.02em; ove
 .status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
 .status[data-active="true"] { color: var(--ok); }
 .status[data-active="true"]::before { background: var(--ok); box-shadow: 0 0 0 4px rgba(38, 162, 105, 0.18); }
-.note {
-  margin-top: 14px;
-  padding: 11px 13px;
-  border-radius: 14px;
-  background: rgba(229, 165, 10, 0.14);
-  border: 1px solid rgba(229, 165, 10, 0.25);
-  color: var(--muted);
-  font-size: 13px;
-}
+.pill { font-size: 12px; font-weight: 750; padding: 5px 10px; border-radius: 999px; background: var(--track); color: var(--muted); white-space: nowrap; }
+.pill[data-running="true"] { color: var(--ok); background: rgba(38, 162, 105, 0.14); }
+.pill[data-pending="true"] { color: var(--warn); background: rgba(229, 165, 10, 0.16); }
+.readiness { margin: 2px 0 14px; display: flex; align-items: flex-start; gap: 8px; font-size: 13.5px; font-weight: 600; color: var(--warn); }
+.readiness::before { content: ""; width: 8px; height: 8px; flex: none; margin-top: 4px; border-radius: 50%; background: var(--warn); }
+.readiness[data-ready="true"] { color: var(--ok); }
+.readiness[data-ready="true"]::before { background: var(--ok); }
 .card {
   background: var(--card);
   border: 1px solid var(--line);
@@ -155,6 +153,7 @@ button.primary {
   color: var(--accent-ink);
 }
 button.primary .icon { width: 20px; height: 20px; fill: currentColor; flex: none; }
+button.primary.end { background: rgba(224, 27, 36, 0.14); color: var(--err); }
 button.primary:disabled { opacity: 0.42; cursor: default; }
 button.primary:disabled:active { transform: none; }
 .hint { margin: 10px 0 0; font-size: 12.5px; color: var(--muted); }
@@ -180,9 +179,20 @@ button.primary:disabled:active { transform: none; }
     <p class="eyebrow" id="profile">Duet</p>
     <h1 id="name">Listener</h1>
     <p class="status" id="status" data-active="false">Loading…</p>
-    <div class="note" id="offline-note" hidden>
-      A session isn't running right now. Changes are saved in your profile and apply the next time it starts.
+  </section>
+
+  <section class="card session-card" aria-labelledby="session-label">
+    <div class="row">
+      <span class="label" id="session-label">Movie Night</span>
+      <span class="pill" id="session-state" data-running="false" data-pending="false" role="status" aria-live="polite">Checking…</span>
     </div>
+    <p class="readiness" id="readiness" data-ready="false">Checking headphones…</p>
+    <button id="session-toggle" class="primary" type="button" disabled aria-label="Start Movie Night">
+      <svg id="icon-session-play" class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.4v13.2a1 1 0 0 0 1.52.85l10.4-6.6a1 1 0 0 0 0-1.7L9.52 4.55A1 1 0 0 0 8 5.4z"/></svg>
+      <svg id="icon-session-stop" class="icon" viewBox="0 0 24 24" aria-hidden="true" hidden><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+      <span id="session-toggle-text">Start Movie Night</span>
+    </button>
+    <p id="session-note" class="hint" hidden></p>
   </section>
 
   <section class="card playback-card" aria-labelledby="playback-label">
@@ -242,8 +252,14 @@ button.primary:disabled:active { transform: none; }
     name: $('name'),
     profile: $('profile'),
     status: $('status'),
-    offlineNote: $('offline-note'),
     net: $('net'),
+    sessionState: $('session-state'),
+    readiness: $('readiness'),
+    sessionToggle: $('session-toggle'),
+    sessionToggleText: $('session-toggle-text'),
+    sessionNote: $('session-note'),
+    iconSessionPlay: $('icon-session-play'),
+    iconSessionStop: $('icon-session-stop'),
     delayMinus: $('delay-minus'),
     delayPlus: $('delay-plus'),
     pause: $('pause'),
@@ -268,6 +284,9 @@ button.primary:disabled:active { transform: none; }
   let pendingPauseAt = 0;
   let lastPauseSyncAt = 0;
   let pauseMessage = '';
+  let pendingSession = null;
+  let pendingSessionAt = 0;
+  let sessionMessage = '';
   let volumeTimer = null;
   let volumeQueued = null;
   let delayTimer = null;
@@ -293,15 +312,58 @@ button.primary:disabled:active { transform: none; }
     el.pauseText.textContent = paused ? 'Resume' : 'Pause';
     el.pause.setAttribute('aria-label', paused ? 'Resume playback' : 'Pause playback');
     el.pause.setAttribute('aria-pressed', paused ? 'true' : 'false');
-    el.iconPause.hidden = paused;
-    el.iconPlay.hidden = !paused;
+    el.iconPause.toggleAttribute('hidden', paused);
+    el.iconPlay.toggleAttribute('hidden', !paused);
+
+    const running = state ? !!state.running : false;
+    const sessionPending = pendingSession !== null;
+    const ready = state ? !!state.ready : false;
+    const canStart = state ? (!!state.can_start || running) : false;
+    const autoSession = state ? !!state.auto_session : false;
+    const waiting = state && Array.isArray(state.waiting_for) ? state.waiting_for : [];
+
+    el.sessionState.textContent = !state ? 'Checking…'
+      : sessionPending ? (pendingSession ? 'Starting…' : 'Ending…')
+      : (running ? 'Live' : 'Off');
+    el.sessionState.dataset.running = (!sessionPending && running) ? 'true' : 'false';
+    el.sessionState.dataset.pending = sessionPending ? 'true' : 'false';
+    el.readiness.textContent = state
+      ? (ready ? 'All headphones ready' : (waiting.length ? ('Waiting for: ' + waiting.join(', ')) : 'Waiting for headphones…'))
+      : 'Checking headphones…';
+    el.readiness.dataset.ready = ready ? 'true' : 'false';
+    el.sessionToggle.disabled = !state || sessionPending || (!running && !canStart);
+    el.sessionToggle.classList.toggle('end', running);
+    el.sessionToggleText.textContent = running ? 'End Movie Night' : 'Start Movie Night';
+    el.sessionToggle.setAttribute('aria-label', running ? 'End Movie Night' : 'Start Movie Night');
+    el.iconSessionPlay.toggleAttribute('hidden', running);
+    el.iconSessionStop.toggleAttribute('hidden', !running);
+    let noteText = '';
+    let noteError = false;
+    if (sessionMessage) {
+      noteText = sessionMessage;
+      noteError = true;
+    } else if (sessionPending) {
+      noteText = pendingSession ? 'Starting Movie Night…' : 'Ending Movie Night…';
+    } else if (state && !running) {
+      if (autoSession) {
+        noteText = ready
+          ? 'Auto-start is on. Press Start Movie Night to resume.'
+          : 'Auto-start is on — Movie Night will begin once your headphones connect.';
+      } else if (!canStart) {
+        noteText = 'Connect an assigned headphone to start Movie Night.';
+      } else if (!ready) {
+        noteText = 'Some headphones are missing. Start now to use the connected ones.';
+      }
+    }
+    el.sessionNote.textContent = noteText;
+    el.sessionNote.hidden = !noteText;
+    el.sessionNote.classList.toggle('error', noteError);
 
     if (state) {
       el.name.textContent = state.name || 'Listener';
       el.profile.textContent = state.profile || 'Duet';
-      el.status.textContent = state.running ? (state.status || 'Ready') : ((state.profile || 'Movie Night') + ' is off');
+      el.status.textContent = state.running ? (state.status || 'Ready') : 'Not in a session';
       el.status.dataset.active = (state.running && state.active) ? 'true' : 'false';
-      el.offlineNote.hidden = !!state.running;
       el.player.textContent = state.player || (state.can_pause ? 'Media player' : 'No player');
       const pauseNote = pauseMessage || (!state.can_pause ? 'Open a movie in mpv, VLC, Firefox or Chrome to pause and resume from here.' : '');
       el.pauseNote.textContent = pauseNote;
@@ -328,7 +390,16 @@ button.primary:disabled:active { transform: none; }
       cache: 'no-store',
       credentials: 'omit'
     });
-    if (!response.ok) throw new Error('HTTP ' + response.status);
+    if (!response.ok) {
+      let message = 'HTTP ' + response.status;
+      try {
+        const error = await response.json();
+        if (error && typeof error.error === 'string') message = error.error;
+      } catch (_) {
+        // Keep the HTTP status fallback.
+      }
+      throw new Error(message);
+    }
     return response.json();
   }
 
@@ -438,6 +509,28 @@ button.primary:disabled:active { transform: none; }
     draw();
     send('/mute', { muted: next });
   });
+  el.sessionToggle.addEventListener('click', () => {
+    if (!state || pendingSession !== null) return;
+    const target = !state.running;
+    if (target && !state.can_start) return;
+    pendingSession = target;
+    pendingSessionAt = performance.now();
+    sessionMessage = '';
+    draw();
+    post('/session', { running: target }).then((reply) => {
+      if (reply && typeof reply.running === 'boolean') pendingSession = reply.running;
+      pendingSessionAt = performance.now();
+      draw();
+    }).catch((err) => {
+      pendingSession = null;
+      pendingSessionAt = 0;
+      const raw = err && err.message ? String(err.message) : '';
+      const detail = raw && !raw.startsWith('HTTP ') && !/fetch|network/i.test(raw) ? ' — ' + raw : '';
+      sessionMessage = 'Could not ' + (target ? 'start' : 'end') + ' Movie Night' + detail + '. Try again.';
+      draw();
+    });
+  });
+
   el.pause.addEventListener('click', () => {
     if (!state || !state.can_pause || pendingPause !== null) return;
     const next = !state.paused;
@@ -474,9 +567,25 @@ button.primary:disabled:active { transform: none; }
         fresh.player = state.player;
         fresh.can_pause = state.can_pause;
       }
+      const previousRunning = state ? !!state.running : null;
       state = fresh;
       const now = performance.now();
       if (!state.can_pause) pauseMessage = '';
+      if (pendingSession !== null) {
+        if (!!state.running === pendingSession) {
+          pendingSession = null;
+          pendingSessionAt = 0;
+          sessionMessage = '';
+        } else if (now - pendingSessionAt > 5000) {
+          sessionMessage = pendingSession
+            ? 'Movie Night did not start. Check Duet on your computer.'
+            : 'Movie Night did not stop. Check Duet on your computer.';
+          pendingSession = null;
+          pendingSessionAt = 0;
+        }
+      } else if (sessionMessage && previousRunning !== null && !!state.running !== previousRunning) {
+        sessionMessage = '';
+      }
       if (pendingVolume !== null && (state.volume === pendingVolume || now - pendingVolumeAt > 2000)) pendingVolume = null;
       if (pendingDelay !== null && (state.delay_ms === pendingDelay || now - pendingDelayAt > 2000)) pendingDelay = null;
       if (pendingMute !== null && (state.muted === pendingMute || now - pendingMuteAt > 2000)) pendingMute = null;

@@ -403,11 +403,15 @@ Life Note 3i path compensates for the LDAC headset arriving later.
       exclusion list is persisted in `Profile.excluded_apps`
 - [x] Phone remote: **Phone Remote…** dialog with opt-in on/off switch and a
       QR code + copyable link per listener. Embedded mobile page controls
-      that listener's volume, mute and sync delay, plus a shared **Pause /
-      Resume** button for the playing media. Pause uses Duet-launched mpv's
-      private IPC socket first, then MPRIS players via `busctl --user` (VLC,
-      Firefox, Chrome/Chromium, Spotify, …); player state is cached briefly
-      and the button disables itself when no controllable player exists.
+      that listener's volume, mute and sync delay, plus shared **Pause /
+      Resume** and **Start / End Movie Night** controls. The Movie Night card
+      shows live headphone readiness (`All headphones ready` / `Waiting for:
+      …`), whether auto-start is enabled, and the stopped/auto-stopped state;
+      Start/End is idempotent and a no-op End never sends Stop (so it cannot
+      suppress Hands-off auto-start). Pause uses Duet-launched mpv's private
+      IPC socket first, then MPRIS players via `busctl --user` (VLC, Firefox,
+      Chrome/Chromium, Spotify, …); player state is cached briefly and the
+      button disables itself when no controllable player exists.
       Local HTTP server binds an ephemeral port only while enabled; fresh
       128-bit tokens per enable are kept in memory, rotate when re-enabled,
       and are revoked when a listener is removed or the remote is switched
@@ -499,7 +503,25 @@ page was driven in headless Chrome through Pause → Resume and the player-exit
 case. Added 5 unit tests (mpv IPC fake socket, MPRIS JSON fixtures, name
 cleanup, pause endpoint scoping/errors, no-player state); 90 tests total.
 
-**Hands-off Movie Night validation.** The 112-test suite (110 without the
+Phone-remote hands-off controls were added and tested: the state endpoint now
+reports `ready`, `waiting_for`, `can_start` and `auto_session`, and
+`POST /api/<token>/session` with `{ "running": true|false }` starts or ends
+Movie Night for any valid listener token. The endpoint is idempotent; a
+redundant Start/End sends no command, End while already stopped never sends
+Stop (so it cannot suppress Hands-off auto-start), Start without any connected
+assigned headphone returns 409, and a closed command channel returns 503. The
+phone page adds a Movie Night card with readiness, live/off state, Start/End
+button and auto-start explanation, driven from the same state polling.
+Live-verified with both real Bluetooth headphones on a temporary low-volume
+profile: readiness showed `All headphones ready`; End from listener B stopped
+the session in 0.5 s and it stayed stopped with auto-start armed; Start from
+listener A re-started it in 0.7 s; headless Chrome showed the live card and
+CDP-driven End/Start clicks updated the real engine and UI; disconnecting Life
+Note 3i showed `Waiting for: Life Note 3i's headphone` with the auto-start note
+and reconnecting auto-restarted the session. The phone and remote-dialog
+screenshots were refreshed; the real config and volumes were untouched.
+
+**Hands-off Movie Night validation.** The 113-test suite (111 without the
 GUI) includes `hands_off` unit tests for readiness/reasons, auto-start,
 transient-failure retry, disconnect grace + reconnect, manual-stop
 suppression/re-arm, partial-session hand-off, disabling while running,

@@ -1520,7 +1520,7 @@ fn show_remote_dialog(app: &Rc<App>) {
     content.append(&heading_row);
 
     let intro = gtk::Label::new(Some(
-        "Let each listener control their own volume, mute and sync delay from a phone on the same Wi‑Fi — and pause or resume the movie together. No app to install — just scan the QR code with the phone camera.",
+        "Let each listener control their own volume, mute and sync delay from a phone on the same Wi‑Fi, see headphone readiness, and start or end Movie Night together. No app to install — just scan the QR code with the phone camera.",
     ));
     intro.set_xalign(0.0);
     intro.set_wrap(true);
@@ -1564,7 +1564,7 @@ fn show_remote_dialog(app: &Rc<App>) {
     content.append(&links_box);
 
     let footer = gtk::Label::new(Some(
-        "Each listener's link controls their own volume, mute and delay, plus shared pause and resume. Only devices on this Wi‑Fi with a listener's link can connect; turn the remote off or quit Duet to revoke access.",
+        "Each listener's link controls their own volume, mute and delay, shows headphone readiness, and shares Movie Night start/end plus pause and resume. Only devices on this Wi‑Fi with a listener's link can connect; turn the remote off or quit Duet to revoke access.",
     ));
     footer.set_xalign(0.0);
     footer.set_wrap(true);
@@ -1825,7 +1825,7 @@ fn build_app(
     ));
     let (item_remote, remote_menu_label) = menu_item_with_label("phone-symbolic", "Phone Remote…");
     item_remote.set_tooltip_text(Some(
-        "Let each listener control their own volume, mute and delay from a phone, and pause the movie",
+        "Let each listener control their own volume, mute and delay from a phone, see readiness, and start or end Movie Night",
     ));
     let item_resync = menu_item("view-refresh-symbolic", "Re-sync Audio");
     item_resync.set_tooltip_text(Some(
