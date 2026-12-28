@@ -177,8 +177,8 @@ GitHub Release.
 
 The header-bar menu holds **New / Rename / Delete Profile**, **Play Movie on
 All Headphones…**, **Playing Apps…**, **Phone Remote…**, **Re-sync Audio**,
-**Lip Sync…**, **Calibrate Sync…**, **Hands-off Movie Night…**, **About** and
-**Quit Duet**.
+**Lip Sync…**, **Calibrate Sync…**, **Measure Latency…**, **Hands-off Movie
+Night…**, **About** and **Quit Duet**.
 Closing the window ends the session cleanly unless **Keep running in the
 background** is on (then it hides); `Ctrl+C` / `SIGTERM` in a terminal always
 ends the session and exits.
@@ -480,10 +480,10 @@ closed.
 }
 ```
 
-The optional `hands_off` block stores the Hands-off Movie Night switches
-(all default to `false` when missing). A corrupt config is never overwritten;
-Duet reports the parse error instead. A config from a newer version is
-refused. Runtime session state lives separately in
+The optional `hands_off` block stores the Hands-off Movie Night and desktop
+integration switches (all default to `false` when missing). A corrupt config
+is never overwritten; Duet reports the parse error instead. A config from a
+newer version is refused. Runtime session state lives separately in
 `$XDG_RUNTIME_DIR/duet/session.json` and is removed when the session ends.
 
 ## How it works

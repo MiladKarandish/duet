@@ -45,15 +45,27 @@ impl ShortcutsService {
             session: Mutex::new(None),
             subscriptions: Mutex::new(Vec::new()),
         });
+        subscribe_activated(&connection, &shared, &tx);
+
+        let create_token = format!("duet_create_{}", unique_suffix());
+        let session_token = format!("duet_session_{}", unique_suffix());
         let mut options = HashMap::<String, glib::Variant>::new();
         options.insert(
             "handle_token".to_string(),
-            format!("duet_create_{}", unique_suffix()).to_variant(),
+            create_token.clone().to_variant(),
         );
         options.insert(
             "session_handle_token".to_string(),
-            format!("duet_session_{}", unique_suffix()).to_variant(),
+            session_token.to_variant(),
         );
+
+        // Subscribe before calling: the portal can emit Response as soon as
+        // the call returns. The predicted path is derived from our unique bus
+        // name and handle token, per the portal request convention.
+        let predicted = request_path(&connection, &create_token);
+        if let Some(path) = predicted.as_deref() {
+            subscribe_create_response(&connection, &shared, &tx, path);
+        }
         let reply = connection
             .call_sync(
                 Some(PORTAL_BUS),
@@ -70,99 +82,108 @@ impl ShortcutsService {
                 anyhow!("the desktop portal does not provide global shortcuts ({err})")
             })?;
         let request_path = reply.child_get::<String>(0);
-
-        // Listen for the shortcut activations for this session.
-        {
-            let tx = tx.clone();
-            let shared_signal = Arc::clone(&shared);
-            let subscription = connection.subscribe_to_signal(
-                Some(PORTAL_BUS),
-                Some(PORTAL_IFACE),
-                Some("Activated"),
-                Some(PORTAL_PATH),
-                None,
-                gio::DBusSignalFlags::NONE,
-                move |signal| {
-                    let Some((session, shortcut_id, _timestamp, _options)) = signal
-                        .parameters
-                        .get::<(String, String, u64, HashMap<String, glib::Variant>)>()
-                    else {
-                        return;
-                    };
-                    let current = shared_signal
-                        .session
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clone();
-                    if current.as_deref() == Some(session.as_str()) {
-                        let _ = tx.send(IntegrationEvent::ShortcutPressed(shortcut_id));
-                    }
-                },
-            );
-            shared
-                .subscriptions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(subscription);
-        }
-
-        // Subscribe to the CreateSession request response.
-        {
-            let tx = tx.clone();
-            let shared_signal = Arc::clone(&shared);
-            let connection_next = connection.clone();
-            let subscription = connection.subscribe_to_signal(
-                Some(PORTAL_BUS),
-                Some(REQUEST_IFACE),
-                Some("Response"),
-                Some(&request_path),
-                None,
-                gio::DBusSignalFlags::NONE,
-                move |signal| {
-                    let Some((code, results)) = signal
-                        .parameters
-                        .get::<(u32, HashMap<String, glib::Variant>)>()
-                    else {
-                        return;
-                    };
-                    if code != 0 {
-                        let _ = tx.send(IntegrationEvent::ShortcutsError(
-                            "Global shortcut setup was cancelled or denied.".to_string(),
-                        ));
-                        return;
-                    }
-                    let Some(session) = results
-                        .get("session_handle")
-                        .and_then(|value| value.str())
-                        .map(str::to_string)
-                    else {
-                        let _ = tx.send(IntegrationEvent::ShortcutsError(
-                            "The desktop portal did not return a shortcut session.".to_string(),
-                        ));
-                        return;
-                    };
-                    *shared_signal
-                        .session
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session.clone());
-                    if let Err(err) =
-                        bind_shortcuts(&connection_next, &shared_signal, &session, &tx)
-                    {
-                        let _ = tx.send(IntegrationEvent::ShortcutsError(format!(
-                            "Could not request global shortcuts: {err:#}"
-                        )));
-                    }
-                },
-            );
-            shared
-                .subscriptions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(subscription);
+        if predicted.as_deref() != Some(request_path.as_str()) {
+            subscribe_create_response(&connection, &shared, &tx, &request_path);
         }
 
         Ok(Self { connection, shared })
     }
+}
+
+fn subscribe_activated(
+    connection: &gio::DBusConnection,
+    shared: &Arc<Shared>,
+    tx: &Sender<IntegrationEvent>,
+) {
+    let tx = tx.clone();
+    let shared_signal = Arc::clone(shared);
+    let subscription = connection.subscribe_to_signal(
+        Some(PORTAL_BUS),
+        Some(PORTAL_IFACE),
+        Some("Activated"),
+        Some(PORTAL_PATH),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |signal| {
+            let Some((session, shortcut_id, _timestamp, _options)) =
+                signal
+                    .parameters
+                    .get::<(String, String, u64, HashMap<String, glib::Variant>)>()
+            else {
+                return;
+            };
+            let current = shared_signal
+                .session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if current.as_deref() == Some(session.as_str()) {
+                let _ = tx.send(IntegrationEvent::ShortcutPressed(shortcut_id));
+            }
+        },
+    );
+    shared
+        .subscriptions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(subscription);
+}
+
+fn subscribe_create_response(
+    connection: &gio::DBusConnection,
+    shared: &Arc<Shared>,
+    tx: &Sender<IntegrationEvent>,
+    path: &str,
+) {
+    let tx = tx.clone();
+    let shared_signal = Arc::clone(shared);
+    let connection_next = connection.clone();
+    let subscription = connection.subscribe_to_signal(
+        Some(PORTAL_BUS),
+        Some(REQUEST_IFACE),
+        Some("Response"),
+        Some(path),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |signal| {
+            let Some((code, results)) = signal
+                .parameters
+                .get::<(u32, HashMap<String, glib::Variant>)>()
+            else {
+                return;
+            };
+            if code != 0 {
+                let _ = tx.send(IntegrationEvent::ShortcutsError(
+                    "Global shortcut setup was cancelled or denied.".to_string(),
+                ));
+                return;
+            }
+            let Some(session) = results
+                .get("session_handle")
+                .and_then(|value| value.str())
+                .map(str::to_string)
+            else {
+                let _ = tx.send(IntegrationEvent::ShortcutsError(
+                    "The desktop portal did not return a shortcut session.".to_string(),
+                ));
+                return;
+            };
+            *shared_signal
+                .session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session.clone());
+            if let Err(err) = bind_shortcuts(&connection_next, &shared_signal, &session, &tx) {
+                let _ = tx.send(IntegrationEvent::ShortcutsError(format!(
+                    "Could not request global shortcuts: {err:#}"
+                )));
+            }
+        },
+    );
+    shared
+        .subscriptions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(subscription);
 }
 
 fn bind_shortcuts(
@@ -182,11 +203,14 @@ fn bind_shortcuts(
             ((*id).to_string(), options)
         })
         .collect();
+    let bind_token = format!("duet_bind_{}", unique_suffix());
     let mut options = HashMap::<String, glib::Variant>::new();
-    options.insert(
-        "handle_token".to_string(),
-        format!("duet_bind_{}", unique_suffix()).to_variant(),
-    );
+    options.insert("handle_token".to_string(), bind_token.clone().to_variant());
+
+    let predicted = request_path(connection, &bind_token);
+    if let Some(path) = predicted.as_deref() {
+        subscribe_bind_response(connection, shared, tx, path);
+    }
     let reply = connection
         .call_sync(
             Some(PORTAL_BUS),
@@ -201,13 +225,24 @@ fn bind_shortcuts(
         )
         .context("portal rejected BindShortcuts")?;
     let request_path = reply.child_get::<String>(0);
+    if predicted.as_deref() != Some(request_path.as_str()) {
+        subscribe_bind_response(connection, shared, tx, &request_path);
+    }
+    Ok(())
+}
+
+fn subscribe_bind_response(
+    connection: &gio::DBusConnection,
+    shared: &Arc<Shared>,
+    tx: &Sender<IntegrationEvent>,
+    path: &str,
+) {
     let tx = tx.clone();
-    let shared = Arc::clone(shared);
     let subscription = connection.subscribe_to_signal(
         Some(PORTAL_BUS),
         Some(REQUEST_IFACE),
         Some("Response"),
-        Some(&request_path),
+        Some(path),
         None,
         gio::DBusSignalFlags::NONE,
         move |signal| {
@@ -234,18 +269,23 @@ fn bind_shortcuts(
                 ));
                 return;
             }
-            if !ids.is_empty() {
-                let _ = tx.send(IntegrationEvent::ShortcutsBound);
-            }
+            let _ = tx.send(IntegrationEvent::ShortcutsBound);
         },
     );
-    let _ = shared;
     shared
         .subscriptions
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push(subscription);
-    Ok(())
+}
+
+/// Standard portal request path for our unique bus name and handle token.
+fn request_path(connection: &gio::DBusConnection, token: &str) -> Option<String> {
+    let unique = connection.unique_name()?;
+    let sender = unique.trim_start_matches(':').replace('.', "_");
+    Some(format!(
+        "/org/freedesktop/portal/desktop/request/{sender}/{token}"
+    ))
 }
 
 fn unique_suffix() -> String {

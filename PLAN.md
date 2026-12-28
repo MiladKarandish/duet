@@ -578,13 +578,15 @@ the menu, and quit cleanly. Global shortcuts bound through
 `org.freedesktop.portal.GlobalShortcuts`; GNOME displayed its **Add Keyboard
 Shortcuts** dialog and stored both shortcuts prominently; injected
 `Ctrl+Alt+M` toggled the session in ~0.1–0.3 s and `Ctrl+Alt+Shift+T` spawned
-the test-tone `pw-play`. Hands-off dialog switches started/stopped both
+the test-tone `pw-play`. Declining the permission dialog reverted
+`global_shortcuts` to false and showed the error in the Hands-off dialog;
+re-enabling re-bound the keys. Hands-off dialog switches started/stopped both
 services, saved `tray_icon`/`global_shortcuts`, and closed the portal session
 on disable. The temporary GNOME shortcut registration and temp profiles were
 cleaned up afterwards; the real profile/volumes and default audio state were
 untouched.
 
-**Hands-off Movie Night validation.** The 119-test suite (117 without the
+**Hands-off Movie Night validation.** The 120-test suite (118 without the
 GUI) includes `hands_off` unit tests for readiness/reasons, auto-start,
 transient-failure retry, disconnect grace + reconnect, manual-stop
 suppression/re-arm, partial-session hand-off, disabling while running,

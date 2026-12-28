@@ -283,7 +283,14 @@ impl Recorder {
             .stderr(Stdio::null())
             .spawn()
             .context("could not start parec (install pulseaudio-utils)")?;
-        let mut stdout = child.stdout.take().context("capture pipe is missing")?;
+        let stdout = child.stdout.take();
+        // Hold the child in a guard before doing fallible work so a missing
+        // pipe or failed reader thread still kills and reaps parec.
+        let mut recorder = Self {
+            child: Some(child),
+            reader: None,
+        };
+        let mut stdout = stdout.context("capture pipe is missing")?;
         let reader = thread::Builder::new()
             .name("duet-measure-rec".to_string())
             .spawn(move || {
@@ -292,10 +299,8 @@ impl Recorder {
                 buffer
             })
             .context("could not start the capture reader")?;
-        Ok(Self {
-            child: Some(child),
-            reader: Some(reader),
-        })
+        recorder.reader = Some(reader);
+        Ok(recorder)
     }
 
     fn exited(&mut self) -> Result<Option<std::process::ExitStatus>> {
@@ -580,8 +585,9 @@ fn summarize(targets: &[MeasureTarget], metrics_ms: &[f64]) -> Result<Vec<Measur
     for (target, &metric) in targets.iter().zip(metrics_ms.iter()) {
         let gap_ms = (slowest - metric).max(0.0);
         let clipped = gap_ms > MAX_DELAY_MS as f64;
+        let capped = gap_ms.min(MAX_DELAY_MS as f64);
         let suggested_delay_ms =
-            (((gap_ms / DELAY_STEP_MS as f64).round() as u32) * DELAY_STEP_MS).min(MAX_DELAY_MS);
+            (((capped / DELAY_STEP_MS as f64).round() as u32) * DELAY_STEP_MS).min(MAX_DELAY_MS);
         out.push(MeasuredTarget {
             id: target.id.clone(),
             name: target.name.clone(),
@@ -738,6 +744,12 @@ mod tests {
         let rounded = summarize(&targets, &[100.0, 100.0, 112.0]).unwrap();
         assert_eq!(rounded[0].suggested_delay_ms, 10);
         assert_eq!(rounded[1].suggested_delay_ms, 10);
+
+        // Absurd gaps still cap safely without overflowing the delay math.
+        let huge = summarize(&targets, &[0.0, 100.0, 1.0e9]).unwrap();
+        assert_eq!(huge[0].suggested_delay_ms, MAX_DELAY_MS);
+        assert!(huge[0].clipped);
+        assert_eq!(huge[2].suggested_delay_ms, 0);
     }
 
     #[test]
@@ -789,6 +801,36 @@ mod tests {
         let bad_metrics = summarize(&targets, &[10.0]);
         assert!(bad_metrics.is_err());
         assert!(summarize(&[], &[]).is_err());
+    }
+
+    #[test]
+    fn rejects_inconsistent_clicks_for_one_target() {
+        let targets = targets(&[("A", "sink.a"), ("B", "sink.b")]);
+        let template = click_template(SAMPLE_RATE);
+        let spacing = 0.45;
+        let events = vec![
+            (0, 0.10),
+            (0, 0.10 + spacing),
+            (0, 0.10 + 2.0 * spacing),
+            (1, 0.10 + 3.0 * spacing),
+            (1, 0.10 + 4.0 * spacing),
+            (1, 0.10 + 5.0 * spacing),
+        ];
+        // Target A's third click arrives 200 ms late; the spread exceeds the
+        // 150 ms jitter limit and must be reported instead of guessed.
+        let metrics = [0.300, 0.300, 0.500, 0.380, 0.380, 0.380];
+        let clicks: Vec<(usize, f64)> = events
+            .iter()
+            .zip(metrics.iter())
+            .enumerate()
+            .map(|(index, ((_, write), metric))| (index, write + metric))
+            .collect();
+        let samples = synthetic_recording(SAMPLE_RATE, &template, &clicks, 4.2, 0.004);
+        let error = analyze_recording(&samples, SAMPLE_RATE, &targets, &events).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("arrived inconsistently"),
+            "unexpected error: {error:#}"
+        );
     }
 
     fn audit_sources() -> Vec<CaptureSource> {

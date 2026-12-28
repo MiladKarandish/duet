@@ -1,5 +1,6 @@
 //! Hands-off Movie Night settings dialog: login autostart, background
-//! behaviour, and headphone-driven automatic sessions.
+//! behaviour, headphone-driven automatic sessions, and optional desktop
+//! integration (tray icon, global shortcuts).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

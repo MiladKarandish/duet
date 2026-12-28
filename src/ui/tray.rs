@@ -154,11 +154,20 @@ impl TrayService {
             bail!("could not own the tray bus name (DBus result {result})");
         }
 
-        let item_node =
-            gio::DBusNodeInfo::for_xml(SNI_XML).map_err(|err| anyhow!(err.to_string()))?;
-        let item_iface = item_node
-            .lookup_interface(ITEM_IFACE)
-            .ok_or_else(|| anyhow!("missing StatusNotifierItem interface"))?;
+        let item_node = match gio::DBusNodeInfo::for_xml(SNI_XML) {
+            Ok(node) => node,
+            Err(err) => {
+                release_bus_name(&connection, &service_name);
+                return Err(anyhow!(err.to_string()));
+            }
+        };
+        let item_iface = match item_node.lookup_interface(ITEM_IFACE) {
+            Some(iface) => iface,
+            None => {
+                release_bus_name(&connection, &service_name);
+                return Err(anyhow!("missing StatusNotifierItem interface"));
+            }
+        };
         let icon_theme_path = std::env::var_os("HOME")
             .map(|home| std::path::PathBuf::from(home).join(".local/share/icons"))
             .filter(|path| path.is_dir())
@@ -210,8 +219,15 @@ impl TrayService {
                     _ => glib::Variant::from(0i32),
                 }
             })
-            .build()
-            .context("could not register the tray icon object")?;
+            .build();
+        let item_registration = match item_registration {
+            Ok(registration) => registration,
+            Err(err) => {
+                release_bus_name(&connection, &service_name);
+                return Err(anyhow!(err.to_string()))
+                    .context("could not register the tray icon object");
+            }
+        };
 
         let menu_node = match gio::DBusNodeInfo::for_xml(MENU_XML) {
             Ok(node) => node,
