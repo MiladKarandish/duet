@@ -165,7 +165,9 @@ stays device-agnostic.
   "hands_off": {
     "start_at_login": false,
     "close_to_background": false,
-    "auto_session": false
+    "auto_session": false,
+    "tray_icon": false,
+    "global_shortcuts": false
   }
 }
 ```
@@ -274,6 +276,8 @@ src/
   ui/                GTK4/libadwaita front-end (window, listener cards, dialogs, CSS)
   ui/measure_ui.rs   microphone/loopback latency measurement dialog
   ui/hands_off_ui.rs Hands-off Movie Night settings dialog
+  ui/tray.rs         best-effort StatusNotifierItem + DBusMenu tray icon
+  ui/shortcuts.rs    best-effort XDG GlobalShortcuts portal client
   cli.rs             CLI rendering + command handlers
 data/                .desktop, app icon, AppStream metainfo
 scripts/             install.sh, smoke-test.sh
@@ -485,8 +489,21 @@ Life Note 3i path compensates for the LDAC headset arriving later.
       quiet delay rather than disabling auto-start until the next reconnect,
       and the worker sends its first snapshot before the initial auto-start so
       the window appears immediately.
-- [ ] Optional tray icon, systemd user service, desktop-global shortcuts
-      (in-app shortcuts and login autostart are done)
+- [x] Optional desktop integration (best-effort): **Show a tray icon when
+      supported** registers a StatusNotifierItem with icon, activation and a
+      small DBusMenu (Show Duet / Start-End Movie Night / Quit Duet) only when
+      `org.kde.StatusNotifierWatcher` is present; **Global keyboard shortcuts
+      (experimental)** creates an XDG portal GlobalShortcuts session and binds
+      `toggle-session` (`CTRL+ALT+m`) and `test-tone` (`CTRL+ALT+SHIFT+t`) with
+      a GNOME permission prompt. Both are opt-in switches in the Hands-off
+      dialog, persisted in `hands_off`; unavailable services report an error
+      and turn the switch back off. Live-verified: tray registration/menu and
+      Show/Start/End/Quit actions; portal bind + permission dialog; real key
+      injection (`Ctrl+Alt+M`, `Ctrl+Alt+Shift+T`) toggled the live session and
+      started the test tone; toggles start/stop services and close portal
+      sessions cleanly. Test-created GNOME shortcut registration was removed
+      after verification.
+- [ ] systemd user service (XDG autostart already covers login; optional)
 - [ ] Cross-PC "second listener over Wi-Fi" (Snapcast integration)
 - [ ] Voice effects for the mic (separate subsystem, later)
 
@@ -552,6 +569,20 @@ and left the app running. Virtual sinks/loopbacks and the temporary config
 were removed afterwards; the real profile and audio defaults were untouched.
 Relevant `pacat`/`parec` source paths were also verified (microphone sources
 sort before monitors; monitors are labeled as software-path-only).
+
+**Desktop integration validation.** Tray service registered with the live
+`org.kde.StatusNotifierWatcher`, exposed all SNI properties, returned a valid
+DBusMenu layout (`Show Duet`, `Start / End Movie Night`, `Quit Duet`), showed
+a hidden background window on Activate, toggled a real Bluetooth session from
+the menu, and quit cleanly. Global shortcuts bound through
+`org.freedesktop.portal.GlobalShortcuts`; GNOME displayed its **Add Keyboard
+Shortcuts** dialog and stored both shortcuts prominently; injected
+`Ctrl+Alt+M` toggled the session in ~0.1–0.3 s and `Ctrl+Alt+Shift+T` spawned
+the test-tone `pw-play`. Hands-off dialog switches started/stopped both
+services, saved `tray_icon`/`global_shortcuts`, and closed the portal session
+on disable. The temporary GNOME shortcut registration and temp profiles were
+cleaned up afterwards; the real profile/volumes and default audio state were
+untouched.
 
 **Hands-off Movie Night validation.** The 119-test suite (117 without the
 GUI) includes `hands_off` unit tests for readiness/reasons, auto-start,

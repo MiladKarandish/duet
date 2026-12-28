@@ -150,6 +150,8 @@ mod tests {
                 start_at_login: true,
                 close_to_background: true,
                 auto_session: true,
+                tray_icon: true,
+                global_shortcuts: true,
             },
             ..AppConfig::default()
         };
@@ -175,6 +177,8 @@ mod tests {
         assert!(!loaded.hands_off.start_at_login);
         assert!(!loaded.hands_off.close_to_background);
         assert!(!loaded.hands_off.auto_session);
+        assert!(!loaded.hands_off.tray_icon);
+        assert!(!loaded.hands_off.global_shortcuts);
         fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 

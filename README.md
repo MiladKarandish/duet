@@ -58,6 +58,13 @@ built natively on PipeWire with a calm GTK4 / libadwaita interface.
   Duet quietly at login, keep it running in the background when the window is
   closed, and start or end Movie Night automatically as your assigned
   headphones connect and disconnect. Everything is saved in the config file.
+- **Optional tray icon & global shortcuts (best-effort)** — opt in from the
+  Hands-off dialog: a StatusNotifier/AppIndicator tray icon (Show Duet /
+  Start-End Movie Night / Quit) appears when the desktop provides a tray host,
+  and XDG-portal global shortcuts (`Ctrl+Alt+M` Start/End Movie Night,
+  `Ctrl+Alt+Shift+T` test tone) work on desktops with GlobalShortcuts support.
+  Stock GNOME has no tray without the AppIndicator extension; unavailable
+  options report an error and switch back off.
 - **Per-app routing** — **Playing Apps…** in the menu lists apps currently
   producing audio and lets you keep chosen ones out of Duet (they play directly
   to your usual output) or send them back through all headphones. Rules are
@@ -96,6 +103,8 @@ built natively on PipeWire with a calm GTK4 / libadwaita interface.
 | WirePlumber | 0.5+ |
 | Command-line tools | `pactl`, `pacat`, `parec`, `pw-cli`, `pw-dump`, `pw-loopback`, `pw-play` (`pulseaudio-utils` + PipeWire tools) |
 | `mpv` (for movie playback) | **Play Movie on All Headphones…** launches mpv with the computed lip-sync offset; without mpv Duet explains how to install it |
+| Optional tray host | A StatusNotifier/AppIndicator host (on GNOME, the AppIndicator extension) for the optional tray icon; without one the tray option reports unavailable |
+| Optional global shortcuts | XDG Desktop Portal `GlobalShortcuts` support; GNOME shows an **Add Keyboard Shortcuts** permission dialog |
 | BlueZ D-Bus (`busctl`, optional) | Reads the Bluetooth transport delay used by the Lip Sync dialog; without it Duet assumes 150 ms for Bluetooth |
 | Build only | Rust **1.92+**, GTK 4.12+, libadwaita 1.5+ development packages |
 
@@ -176,7 +185,7 @@ ends the session and exits.
 
 ### Hands-off Movie Night
 
-Open **Hands-off Movie Night…** from the menu for three saved switches:
+Open **Hands-off Movie Night…** from the menu for saved switches:
 
 - **Start Duet at login** writes a standard XDG autostart entry to
   `$XDG_CONFIG_HOME/autostart/io.github.miladkarandish.Duet.desktop` (usually
@@ -185,7 +194,8 @@ Open **Hands-off Movie Night…** from the menu for three saved switches:
 - **Keep running in the background** makes the window's close button hide Duet
   instead of quitting. The session, phone remote and movie keep running; click
   Duet in the app grid or run `duet` again to bring the window back. **Quit
-  Duet** from the menu exits completely. (There is no tray icon yet.)
+  Duet** from the menu exits completely. Enable a tray icon below for a
+  convenient Show / Start-End / Quit menu when your desktop supports one.
 - **Auto-start with headphones** watches the active profile's headphone
   assignments. Movie Night starts automatically once every listener has an
   assigned headphone connected, and ends after about five seconds if one
@@ -195,9 +205,21 @@ Open **Hands-off Movie Night…** from the menu for three saved switches:
   headphones are missing is left alone; it becomes auto-managed once all
   assigned headphones are ready. Turning auto-start off never ends a running
   session.
+- **Show a tray icon when supported** registers a best-effort
+  StatusNotifierItem + menu (Show Duet, Start / End Movie Night, Quit Duet)
+  with the desktop tray host. On stock GNOME there is no tray unless the
+  AppIndicator extension is installed; if no host is present, Duet reports
+  that and turns the switch back off.
+- **Global keyboard shortcuts (experimental)** asks the XDG Desktop Portal for
+  global keys: `Ctrl+Alt+M` starts or ends Movie Night and `Ctrl+Alt+Shift+T`
+  plays the test tone. GNOME shows an **Add Keyboard Shortcuts** dialog the
+  first time; the shortcuts can be changed in GNOME Settings → Keyboard →
+  View and Customize Shortcuts → Global Shortcuts. If the portal or backend
+  does not support GlobalShortcuts, Duet reports it and turns the switch off.
+  Shortcuts are only registered while Duet is running.
 
 <p align="center">
-  <img src="screenshots/hands-off.png" alt="Duet Hands-off Movie Night settings" width="520">
+  <img src="screenshots/hands-off.png" alt="Duet Hands-off Movie Night settings with desktop integration switches" width="520">
 </p>
 
 Duet is single-instance: launching it or opening a movie while it is already
@@ -394,6 +416,8 @@ you trust.
 | `Ctrl+L` | Open the Lip Sync dialog |
 | `Ctrl+Shift+C` | Open the Calibrate Sync wizard |
 | `Ctrl+R` | Re-sync the headphone audio paths |
+| `Ctrl+Alt+M` | Start / End Movie Night (optional global shortcut) |
+| `Ctrl+Alt+Shift+T` | Play the test tone (optional global shortcut) |
 
 Per-app routing lives in **Duet menu → Playing Apps…**: switch an app off to
 keep it out of the Duet mix (it plays directly to the output Duet took over);
@@ -449,7 +473,9 @@ closed.
   "hands_off": {
     "start_at_login": false,
     "close_to_background": true,
-    "auto_session": true
+    "auto_session": true,
+    "tray_icon": false,
+    "global_shortcuts": false
   }
 }
 ```
@@ -522,6 +548,8 @@ src/ui/               GTK4/libadwaita window, listener cards, dialogs, CSS
 src/ui/calibrate.rs   flash-&-click sync calibration wizard
 src/ui/measure_ui.rs  microphone/loopback latency measurement dialog
 src/ui/hands_off_ui.rs  Hands-off Movie Night settings dialog
+src/ui/tray.rs        best-effort StatusNotifierItem + DBusMenu tray icon
+src/ui/shortcuts.rs   best-effort XDG portal GlobalShortcuts service
 src/demo.rs           simulated headphones for `duet --demo`
 data/                 desktop entry, icon, AppStream metainfo
 ```
@@ -538,11 +566,14 @@ data/                 desktop entry, icon, AppStream metainfo
 - **Measure Latency…** provides a relative microphone/loopback measurement;
   because the microphone cannot see the video, absolute audio-vs-picture
   offset still relies on reported Bluetooth latency, Lip Sync trim and the
-  by-ear flash-&-click wizard. An optional tray icon, desktop-global hotkeys
-  and a cross-PC bridge are still planned (see [PLAN.md](PLAN.md)); voice
-  effects are out of scope for now. Login autostart and background running are
-  available via **Hands-off Movie Night**; reopen a hidden window from the app
-  grid or by running `duet`.
+  by-ear flash-&-click wizard.
+- The optional **tray icon** and **global shortcuts** are best-effort: the tray
+  needs a StatusNotifier/AppIndicator host (stock GNOME needs the AppIndicator
+  extension), and shortcuts depend on the desktop implementing the
+  GlobalShortcuts portal. A cross-PC bridge remains planned (see
+  [PLAN.md](PLAN.md)); voice effects are out of scope for now. Login autostart
+  and background running are available via **Hands-off Movie Night**; reopen a
+  hidden window from the app grid or by running `duet`.
 - The lip-sync recommendation is only as good as the latency the headset
   reports and the by-ear calibration; wired outputs need no correction and
   Bluetooth headsets without a report fall back to 150 ms.

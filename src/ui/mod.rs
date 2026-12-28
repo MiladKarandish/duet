@@ -4,11 +4,13 @@ mod calibrate;
 mod card;
 mod hands_off_ui;
 mod measure_ui;
+mod shortcuts;
+mod tray;
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -113,6 +115,16 @@ struct Widgets {
     remote_menu_label: gtk::Label,
 }
 
+#[derive(Debug, Clone)]
+pub(super) enum IntegrationEvent {
+    TrayShow,
+    TrayToggleSession,
+    TrayQuit,
+    ShortcutPressed(String),
+    ShortcutsBound,
+    ShortcutsError(String),
+}
+
 struct App {
     cmd_tx: Sender<EngineCommand>,
     window: adw::ApplicationWindow,
@@ -138,6 +150,13 @@ struct App {
     /// catches up, so closing the window immediately after toggling it does
     /// not read a stale snapshot.
     close_hint: Cell<Option<(bool, Instant)>>,
+    /// Best-effort StatusNotifier tray service, when enabled and available.
+    tray: RefCell<Option<tray::TrayService>>,
+    /// Best-effort XDG portal global-shortcuts service, when enabled.
+    shortcuts: RefCell<Option<shortcuts::ShortcutsService>>,
+    integration_tx: Sender<IntegrationEvent>,
+    integration_rx: RefCell<Option<Receiver<IntegrationEvent>>>,
+    integration_error: RefCell<Option<String>>,
 }
 
 impl App {
@@ -226,6 +245,115 @@ impl App {
 
     fn clear_measure_ui(&self) {
         self.measure_ui.borrow_mut().take();
+    }
+
+    fn integration_error(&self) -> Option<String> {
+        self.integration_error.borrow().clone()
+    }
+
+    fn toggle_session(&self) {
+        let running = self
+            .snapshot()
+            .map(|snapshot| snapshot.session.running)
+            .unwrap_or(false);
+        self.send(if running {
+            EngineCommand::Stop
+        } else {
+            EngineCommand::Start
+        });
+    }
+
+    fn set_tray_icon(&self, enabled: bool) {
+        if self.demo {
+            if enabled {
+                *self.integration_error.borrow_mut() =
+                    Some("Desktop integration is disabled in demo mode.".to_string());
+                self.send(EngineCommand::SetTrayIcon { enabled: false });
+            }
+            return;
+        }
+        if !enabled {
+            self.tray.borrow_mut().take();
+            self.integration_error.borrow_mut().take();
+            self.send(EngineCommand::SetTrayIcon { enabled: false });
+            return;
+        }
+        if self.tray.borrow().is_some() {
+            return;
+        }
+        match tray::TrayService::start(self.integration_tx.clone()) {
+            Ok(service) => {
+                *self.tray.borrow_mut() = Some(service);
+                self.integration_error.borrow_mut().take();
+                self.send(EngineCommand::SetTrayIcon { enabled: true });
+            }
+            Err(err) => {
+                *self.integration_error.borrow_mut() = Some(format!(
+                    "Tray icon is not available on this desktop: {err:#}"
+                ));
+                self.send(EngineCommand::SetTrayIcon { enabled: false });
+            }
+        }
+    }
+
+    fn set_global_shortcuts(&self, enabled: bool) {
+        if self.demo {
+            if enabled {
+                *self.integration_error.borrow_mut() =
+                    Some("Desktop integration is disabled in demo mode.".to_string());
+                self.send(EngineCommand::SetGlobalShortcuts { enabled: false });
+            }
+            return;
+        }
+        if !enabled {
+            self.shortcuts.borrow_mut().take();
+            self.integration_error.borrow_mut().take();
+            self.send(EngineCommand::SetGlobalShortcuts { enabled: false });
+            return;
+        }
+        if self.shortcuts.borrow().is_some() {
+            return;
+        }
+        self.integration_error.borrow_mut().take();
+        match shortcuts::ShortcutsService::start(self.integration_tx.clone()) {
+            Ok(service) => {
+                *self.shortcuts.borrow_mut() = Some(service);
+                self.send(EngineCommand::SetGlobalShortcuts { enabled: true });
+            }
+            Err(err) => {
+                *self.integration_error.borrow_mut() =
+                    Some(format!("Global shortcuts are not available: {err:#}"));
+                self.send(EngineCommand::SetGlobalShortcuts { enabled: false });
+            }
+        }
+    }
+
+    fn handle_integration_event(&self, event: IntegrationEvent) {
+        match event {
+            IntegrationEvent::TrayShow => self.window.present(),
+            IntegrationEvent::TrayToggleSession => self.toggle_session(),
+            IntegrationEvent::TrayQuit => {
+                self.quitting.set(true);
+                self.window.close();
+            }
+            IntegrationEvent::ShortcutPressed(id) => match id.as_str() {
+                "toggle-session" => self.toggle_session(),
+                "test-tone" => self.send(EngineCommand::PlayTestTone),
+                _ => {}
+            },
+            IntegrationEvent::ShortcutsBound => {
+                if self.shortcuts.borrow().is_some() {
+                    self.integration_error.borrow_mut().take();
+                }
+            }
+            IntegrationEvent::ShortcutsError(message) => {
+                if self.shortcuts.borrow().is_some() {
+                    *self.integration_error.borrow_mut() = Some(message);
+                    self.shortcuts.borrow_mut().take();
+                    self.send(EngineCommand::SetGlobalShortcuts { enabled: false });
+                }
+            }
+        }
     }
 
     /// True when Duet can launch a movie player; otherwise shows a clear
@@ -1668,6 +1796,39 @@ fn build_app(
     load_css();
 
     let profile = &initial.profile;
+    let hands_off = initial.config.hands_off;
+    let (integration_tx, integration_rx) = std::sync::mpsc::channel::<IntegrationEvent>();
+    let mut startup_integration_error = None;
+    let mut startup_reverts = Vec::new();
+    let tray_service = if hands_off.tray_icon {
+        match tray::TrayService::start(integration_tx.clone()) {
+            Ok(service) => Some(service),
+            Err(err) => {
+                startup_integration_error = Some(format!(
+                    "Tray icon is not available on this desktop: {err:#}"
+                ));
+                startup_reverts.push(EngineCommand::SetTrayIcon { enabled: false });
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let shortcuts_service = if hands_off.global_shortcuts {
+        match shortcuts::ShortcutsService::start(integration_tx.clone()) {
+            Ok(service) => Some(service),
+            Err(err) => {
+                if startup_integration_error.is_none() {
+                    startup_integration_error =
+                        Some(format!("Global shortcuts are not available: {err:#}"));
+                }
+                startup_reverts.push(EngineCommand::SetGlobalShortcuts { enabled: false });
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // ---- Hero card ---------------------------------------------------------
     let hero_title = gtk::Label::new(Some("Ready when you are"));
@@ -1943,7 +2104,15 @@ fn build_app(
         mpv: RefCell::new(None),
         demo,
         close_hint: Cell::new(None),
+        tray: RefCell::new(tray_service),
+        shortcuts: RefCell::new(shortcuts_service),
+        integration_tx,
+        integration_rx: RefCell::new(Some(integration_rx)),
+        integration_error: RefCell::new(startup_integration_error),
     });
+    for command in startup_reverts {
+        let _ = app.cmd_tx.send(command);
+    }
 
     // ---- Signals: hero -----------------------------------------------------
     {
@@ -2243,6 +2412,41 @@ fn build_app(
         application.set_accels_for_action("win.lip-sync", &["<Control>l"]);
         application.set_accels_for_action("win.resync", &["<Control>r"]);
         application.set_accels_for_action("win.calibrate", &["<Control><Shift>c"]);
+    }
+
+    // Poll tray / portal events on the GTK main loop.
+    {
+        let weak = Rc::downgrade(&app);
+        let _ = glib::timeout_add_local(Duration::from_millis(120), move || {
+            let Some(app) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let mut events = Vec::new();
+            let mut disconnected = false;
+            {
+                let rx_ref = app.integration_rx.borrow();
+                let Some(rx) = rx_ref.as_ref() else {
+                    return glib::ControlFlow::Break;
+                };
+                loop {
+                    match rx.try_recv() {
+                        Ok(event) => events.push(event),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if disconnected {
+                app.integration_rx.borrow_mut().take();
+            }
+            for event in events {
+                app.handle_integration_event(event);
+            }
+            glib::ControlFlow::Continue
+        });
     }
 
     app

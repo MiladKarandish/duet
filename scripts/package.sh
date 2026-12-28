@@ -47,7 +47,8 @@ Description: Movie nights for two or up to four on Linux, built on PipeWire.
  Shared headphone audio with up to four listeners, independent volumes,
  per-listener sync delay, flash-&-click and measured microphone latency
  calibration, Bluetooth quality checks, hands-off auto-start and background
- mode, and one-click movie playback in mpv with the right lip-sync offset.
+ mode, optional tray icon/global shortcuts, and one-click movie playback in
+ mpv with the right lip-sync offset.
 Homepage: https://github.com/MiladKarandish/duet
 CTRL
 sed -i 's|^Exec=duet|Exec=/usr/bin/duet|' "$DEBROOT/usr/share/applications/$APP_ID.desktop"

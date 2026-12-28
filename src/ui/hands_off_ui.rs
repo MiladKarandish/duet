@@ -51,7 +51,7 @@ pub(super) fn show_hands_off_dialog(app: &Rc<App>) {
     let dialog = adw::Dialog::builder()
         .title("Hands-off Movie Night")
         .content_width(600)
-        .content_height(450)
+        .content_height(640)
         .follows_content_size(false)
         .build();
 
@@ -102,6 +102,23 @@ pub(super) fn show_hands_off_dialog(app: &Rc<App>) {
     content.append(&start_row);
     content.append(&background_row);
     content.append(&auto_row);
+
+    let integration_caption = gtk::Label::new(Some("Desktop integration (optional)"));
+    integration_caption.set_xalign(0.0);
+    integration_caption.add_css_class("duet-caption");
+    content.append(&integration_caption);
+    let (tray_row, tray_switch) = switch_row(
+        "Show a tray icon when supported",
+        "Adds a tray icon when the desktop exposes a StatusNotifier/AppIndicator host. Stock GNOME needs the AppIndicator extension; without a host this switch reports that it is unavailable.",
+        initial.tray_icon,
+    );
+    let (shortcuts_row, shortcuts_switch) = switch_row(
+        "Global keyboard shortcuts (experimental)",
+        "Ask the desktop portal for shortcuts to start/end Movie Night and play the test tone. GNOME shows a permission dialog; support varies by desktop.",
+        initial.global_shortcuts,
+    );
+    content.append(&tray_row);
+    content.append(&shortcuts_row);
 
     let status_label = gtk::Label::new(None);
     status_label.set_xalign(0.0);
@@ -172,6 +189,26 @@ pub(super) fn show_hands_off_dialog(app: &Rc<App>) {
             });
         });
     }
+    {
+        let app = Rc::clone(app);
+        let updating = Rc::clone(&updating);
+        tray_switch.connect_active_notify(move |switch| {
+            if updating.get() {
+                return;
+            }
+            app.set_tray_icon(switch.is_active());
+        });
+    }
+    {
+        let app = Rc::clone(app);
+        let updating = Rc::clone(&updating);
+        shortcuts_switch.connect_active_notify(move |switch| {
+            if updating.get() {
+                return;
+            }
+            app.set_global_shortcuts(switch.is_active());
+        });
+    }
 
     {
         let dialog_for_close = dialog.clone();
@@ -187,6 +224,8 @@ pub(super) fn show_hands_off_dialog(app: &Rc<App>) {
         let start_switch = start_switch.clone();
         let background_switch = background_switch.clone();
         let auto_switch = auto_switch.clone();
+        let tray_switch = tray_switch.clone();
+        let shortcuts_switch = shortcuts_switch.clone();
         let status_label = status_label.clone();
         let error_label = error_label.clone();
         let id = glib::timeout_add_local(Duration::from_millis(200), move || {
@@ -204,15 +243,25 @@ pub(super) fn show_hands_off_dialog(app: &Rc<App>) {
             if auto_switch.is_active() != settings.auto_session {
                 auto_switch.set_active(settings.auto_session);
             }
+            if tray_switch.is_active() != settings.tray_icon {
+                tray_switch.set_active(settings.tray_icon);
+            }
+            if shortcuts_switch.is_active() != settings.global_shortcuts {
+                shortcuts_switch.set_active(settings.global_shortcuts);
+            }
             updating.set(false);
 
-            if let Some(notice) = snapshot.notice.as_deref() {
-                if notice.to_ascii_lowercase().contains("autostart") {
-                    error_label.set_text(notice);
-                    error_label.set_visible(true);
-                } else {
-                    error_label.set_visible(false);
+            let notice_error = snapshot
+                .notice
+                .as_deref()
+                .filter(|notice| notice.to_ascii_lowercase().contains("autostart"))
+                .map(str::to_string);
+            let integration_error = app.integration_error();
+            if let Some(error) = integration_error.or(notice_error) {
+                if error_label.text() != error {
+                    error_label.set_text(&error);
                 }
+                error_label.set_visible(true);
             } else {
                 error_label.set_visible(false);
             }

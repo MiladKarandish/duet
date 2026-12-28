@@ -41,6 +41,8 @@ pub enum EngineCommand {
     SetStartAtLogin { enabled: bool },
     SetCloseToBackground { enabled: bool },
     SetAutoSession { enabled: bool },
+    SetTrayIcon { enabled: bool },
+    SetGlobalShortcuts { enabled: bool },
     Resync,
     Refresh,
     Quit,
@@ -124,6 +126,12 @@ pub fn handle_command(engine: &mut Engine, command: EngineCommand) {
         }
         EngineCommand::SetAutoSession { enabled } => {
             engine.set_hands_off(|settings| settings.auto_session = enabled);
+        }
+        EngineCommand::SetTrayIcon { enabled } => {
+            engine.set_hands_off(|settings| settings.tray_icon = enabled);
+        }
+        EngineCommand::SetGlobalShortcuts { enabled } => {
+            engine.set_hands_off(|settings| settings.global_shortcuts = enabled);
         }
         EngineCommand::Resync => {
             if let Err(err) = engine.resync() {
@@ -295,10 +303,23 @@ mod tests {
         assert!(saved.config.hands_off.close_to_background);
         assert!(!saved.session.running, "no listeners are assigned");
 
+        cmd_tx
+            .send(EngineCommand::SetTrayIcon { enabled: true })
+            .unwrap();
+        wait_for(&rx, 4, |snapshot| snapshot.config.hands_off.tray_icon);
+        cmd_tx
+            .send(EngineCommand::SetGlobalShortcuts { enabled: true })
+            .unwrap();
+        wait_for(&rx, 4, |snapshot| {
+            snapshot.config.hands_off.global_shortcuts
+        });
+
         let on_disk: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(on_disk["hands_off"]["close_to_background"], true);
         assert_eq!(on_disk["hands_off"]["auto_session"], true);
+        assert_eq!(on_disk["hands_off"]["tray_icon"], true);
+        assert_eq!(on_disk["hands_off"]["global_shortcuts"], true);
 
         cmd_tx.send(EngineCommand::Quit).unwrap();
         drop(cmd_tx);

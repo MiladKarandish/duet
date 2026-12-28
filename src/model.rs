@@ -264,7 +264,7 @@ impl Default for Profile {
     }
 }
 
-/// App-level hands-off Movie Night preferences.
+/// App-level hands-off and optional desktop-integration preferences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct HandsOffSettings {
@@ -275,6 +275,10 @@ pub struct HandsOffSettings {
     /// Start when every assigned headphone is connected and end a few
     /// seconds after one disconnects.
     pub auto_session: bool,
+    /// Best-effort StatusNotifier tray icon (when a desktop host exists).
+    pub tray_icon: bool,
+    /// Best-effort global shortcuts through the XDG portal.
+    pub global_shortcuts: bool,
 }
 
 /// Everything persisted to `~/.config/duet/config.json`.
@@ -283,7 +287,7 @@ pub struct AppConfig {
     pub version: u32,
     pub active_profile: String,
     pub profiles: Vec<Profile>,
-    /// Hands-off Movie Night options (start at login, background, auto-session).
+    /// Hands-off Movie Night and optional desktop-integration options.
     #[serde(default)]
     pub hands_off: HandsOffSettings,
 }
