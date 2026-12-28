@@ -70,8 +70,8 @@ h1 { margin: 0; font-size: 30px; line-height: 1.12; letter-spacing: -0.02em; ove
 .pill { font-size: 12px; font-weight: 750; padding: 5px 10px; border-radius: 999px; background: var(--track); color: var(--muted); white-space: nowrap; }
 .pill[data-running="true"] { color: var(--ok); background: rgba(38, 162, 105, 0.14); }
 .pill[data-pending="true"] { color: var(--warn); background: rgba(229, 165, 10, 0.16); }
-.readiness { margin: 2px 0 14px; display: flex; align-items: flex-start; gap: 8px; font-size: 13.5px; font-weight: 600; color: var(--warn); }
-.readiness::before { content: ""; width: 8px; height: 8px; flex: none; margin-top: 4px; border-radius: 50%; background: var(--warn); }
+.readiness { position: relative; margin: 2px 0 14px; padding-left: 16px; font-size: 13.5px; font-weight: 600; color: var(--warn); overflow-wrap: anywhere; }
+.readiness::before { content: ""; position: absolute; left: 0; top: 5px; width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
 .readiness[data-ready="true"] { color: var(--ok); }
 .readiness[data-ready="true"]::before { background: var(--ok); }
 .card {
@@ -346,9 +346,13 @@ button.primary:disabled:active { transform: none; }
       noteText = pendingSession ? 'Starting Movie Night…' : 'Ending Movie Night…';
     } else if (state && !running) {
       if (autoSession) {
-        noteText = ready
-          ? 'Auto-start is on. Press Start Movie Night to resume.'
-          : 'Auto-start is on — Movie Night will begin once your headphones connect.';
+        if (ready) {
+          noteText = 'Auto-start is on. Press Start Movie Night to resume.';
+        } else if (canStart) {
+          noteText = 'Auto-start is on — press Start to use the connected headphones, or wait for all of them.';
+        } else {
+          noteText = 'Auto-start is on — Movie Night will begin once your headphones connect.';
+        }
       } else if (!canStart) {
         noteText = 'Connect an assigned headphone to start Movie Night.';
       } else if (!ready) {
@@ -568,6 +572,7 @@ button.primary:disabled:active { transform: none; }
         fresh.can_pause = state.can_pause;
       }
       const previousRunning = state ? !!state.running : null;
+      const previousCanStart = state ? !!state.can_start : null;
       state = fresh;
       const now = performance.now();
       if (!state.can_pause) pauseMessage = '';
@@ -584,6 +589,8 @@ button.primary:disabled:active { transform: none; }
           pendingSessionAt = 0;
         }
       } else if (sessionMessage && previousRunning !== null && !!state.running !== previousRunning) {
+        sessionMessage = '';
+      } else if (sessionMessage && previousCanStart !== null && !!state.can_start !== previousCanStart) {
         sessionMessage = '';
       }
       if (pendingVolume !== null && (state.volume === pendingVolume || now - pendingVolumeAt > 2000)) pendingVolume = null;

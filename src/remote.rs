@@ -2003,6 +2003,14 @@ mod tests {
         assert_eq!(status, 404);
         let (status, _, _) = http(addr, "GET", &format!("/r/{token_a}"), None, b"");
         assert_eq!(status, 404);
+        let (status, _, _) = http(
+            addr,
+            "POST",
+            &format!("/api/{token_a}/session"),
+            Some("application/json"),
+            br#"{"running":false}"#,
+        );
+        assert_eq!(status, 404, "a removed listener loses shared controls too");
         assert_eq!(server.links().len(), 2);
     }
 }
