@@ -529,7 +529,7 @@ button.primary:disabled:active { transform: none; }
       pendingSession = null;
       pendingSessionAt = 0;
       const raw = err && err.message ? String(err.message) : '';
-      const detail = raw && !raw.startsWith('HTTP ') && !/fetch|network/i.test(raw) ? ' — ' + raw : '';
+      const detail = raw === 'no headphones are connected' ? ' — ' + raw : '';
       sessionMessage = 'Could not ' + (target ? 'start' : 'end') + ' Movie Night' + detail + '. Try again.';
       draw();
     });

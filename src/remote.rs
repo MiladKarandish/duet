@@ -889,18 +889,26 @@ fn post_session(
     cmd_tx: &Sender<EngineCommand>,
     token: &str,
 ) -> Response {
-    if authorized_id(shared, token).is_none() {
-        return Response::error(404);
-    }
+    // Validate the token and read the session state under one lock so a
+    // listener removed concurrently cannot still trigger a shared action.
+    let (running, can_start) = {
+        let shared = lock(shared);
+        if token.is_empty() || token.len() > MAX_TOKEN_LEN {
+            return Response::error(404);
+        }
+        let Some(id) = shared.id_for_token(token) else {
+            return Response::error(404);
+        };
+        if !shared.state.listeners.contains_key(id) {
+            return Response::error(404);
+        }
+        (shared.state.running, shared.state.can_start)
+    };
     if !request.is_json() {
         return Response::error(415);
     }
     let Ok(payload) = serde_json::from_slice::<SessionPayload>(&request.body) else {
         return Response::error(400);
-    };
-    let (running, can_start) = {
-        let shared = lock(shared);
-        (shared.state.running, shared.state.can_start)
     };
     if payload.running {
         if running {
@@ -1646,6 +1654,15 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         // Rejected session requests never reach the engine.
+        let overlong_token = "a".repeat(MAX_TOKEN_LEN + 1);
+        let (status, _, _) = http(
+            addr,
+            "POST",
+            &format!("/api/{overlong_token}/session"),
+            Some("application/json"),
+            br#"{"running":true}"#,
+        );
+        assert_eq!(status, 404);
         for (expected, method, path, content_type, body) in [
             (
                 404,
