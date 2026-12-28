@@ -3,8 +3,9 @@
 //! integration (tray icon, global shortcuts).
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk::glib;
 use gtk::prelude::*;
@@ -36,11 +37,34 @@ fn switch_row(title: &str, subtitle: &str, active: bool) -> (gtk::Box, gtk::Swit
     switch.set_active(active);
     switch.set_valign(gtk::Align::Center);
     switch.set_tooltip_text(Some(title));
-    switch.update_property(&[gtk::accessible::Property::Label(title)]);
+    switch.update_property(&[
+        gtk::accessible::Property::Label(title),
+        gtk::accessible::Property::Description(subtitle),
+    ]);
 
     row.append(&text);
     row.append(&switch);
     (row, switch)
+}
+
+type PendingSwitch = RefCell<HashMap<&'static str, (bool, Instant)>>;
+
+fn sync_switch(switch: &gtk::Switch, value: bool, field: &'static str, pending: &PendingSwitch) {
+    {
+        let mut pending = pending.borrow_mut();
+        if let Some((expected, at)) = pending.get(field).copied() {
+            if expected == value {
+                pending.remove(field);
+            } else if at.elapsed() < Duration::from_secs(3) {
+                return;
+            } else {
+                pending.remove(field);
+            }
+        }
+    }
+    if switch.is_active() != value {
+        switch.set_active(value);
+    }
 }
 
 pub(super) fn show_hands_off_dialog(app: &Rc<App>) {
@@ -156,13 +180,18 @@ pub(super) fn show_hands_off_dialog(app: &Rc<App>) {
     scrolled.set_child(Some(&clamp));
 
     let updating = Rc::new(Cell::new(false));
+    let pending: Rc<PendingSwitch> = Rc::new(RefCell::new(HashMap::new()));
     {
         let app = Rc::clone(app);
         let updating = Rc::clone(&updating);
+        let pending = Rc::clone(&pending);
         start_switch.connect_active_notify(move |switch| {
             if updating.get() {
                 return;
             }
+            pending
+                .borrow_mut()
+                .insert("start_at_login", (switch.is_active(), Instant::now()));
             app.send(EngineCommand::SetStartAtLogin {
                 enabled: switch.is_active(),
             });
@@ -171,20 +200,28 @@ pub(super) fn show_hands_off_dialog(app: &Rc<App>) {
     {
         let app = Rc::clone(app);
         let updating = Rc::clone(&updating);
+        let pending = Rc::clone(&pending);
         background_switch.connect_active_notify(move |switch| {
             if updating.get() {
                 return;
             }
+            pending
+                .borrow_mut()
+                .insert("close_to_background", (switch.is_active(), Instant::now()));
             app.set_close_to_background(switch.is_active());
         });
     }
     {
         let app = Rc::clone(app);
         let updating = Rc::clone(&updating);
+        let pending = Rc::clone(&pending);
         auto_switch.connect_active_notify(move |switch| {
             if updating.get() {
                 return;
             }
+            pending
+                .borrow_mut()
+                .insert("auto_session", (switch.is_active(), Instant::now()));
             app.send(EngineCommand::SetAutoSession {
                 enabled: switch.is_active(),
             });
@@ -193,21 +230,33 @@ pub(super) fn show_hands_off_dialog(app: &Rc<App>) {
     {
         let app = Rc::clone(app);
         let updating = Rc::clone(&updating);
+        let pending = Rc::clone(&pending);
         tray_switch.connect_active_notify(move |switch| {
             if updating.get() {
                 return;
             }
-            app.set_tray_icon(switch.is_active());
+            let enabled = switch.is_active();
+            if app.set_tray_icon(enabled) {
+                pending
+                    .borrow_mut()
+                    .insert("tray_icon", (enabled, Instant::now()));
+            }
         });
     }
     {
         let app = Rc::clone(app);
         let updating = Rc::clone(&updating);
+        let pending = Rc::clone(&pending);
         shortcuts_switch.connect_active_notify(move |switch| {
             if updating.get() {
                 return;
             }
-            app.set_global_shortcuts(switch.is_active());
+            let enabled = switch.is_active();
+            if app.set_global_shortcuts(enabled) {
+                pending
+                    .borrow_mut()
+                    .insert("global_shortcuts", (enabled, Instant::now()));
+            }
         });
     }
 
@@ -222,6 +271,7 @@ pub(super) fn show_hands_off_dialog(app: &Rc<App>) {
     {
         let app = Rc::clone(app);
         let updating = Rc::clone(&updating);
+        let pending = Rc::clone(&pending);
         let start_switch = start_switch.clone();
         let background_switch = background_switch.clone();
         let auto_switch = auto_switch.clone();
@@ -235,21 +285,31 @@ pub(super) fn show_hands_off_dialog(app: &Rc<App>) {
             };
             let settings = snapshot.config.hands_off;
             updating.set(true);
-            if start_switch.is_active() != settings.start_at_login {
-                start_switch.set_active(settings.start_at_login);
-            }
-            if background_switch.is_active() != settings.close_to_background {
-                background_switch.set_active(settings.close_to_background);
-            }
-            if auto_switch.is_active() != settings.auto_session {
-                auto_switch.set_active(settings.auto_session);
-            }
-            if tray_switch.is_active() != settings.tray_icon {
-                tray_switch.set_active(settings.tray_icon);
-            }
-            if shortcuts_switch.is_active() != settings.global_shortcuts {
-                shortcuts_switch.set_active(settings.global_shortcuts);
-            }
+            sync_switch(
+                &start_switch,
+                settings.start_at_login,
+                "start_at_login",
+                &pending,
+            );
+            sync_switch(
+                &background_switch,
+                settings.close_to_background,
+                "close_to_background",
+                &pending,
+            );
+            sync_switch(
+                &auto_switch,
+                settings.auto_session,
+                "auto_session",
+                &pending,
+            );
+            sync_switch(&tray_switch, settings.tray_icon, "tray_icon", &pending);
+            sync_switch(
+                &shortcuts_switch,
+                settings.global_shortcuts,
+                "global_shortcuts",
+                &pending,
+            );
             updating.set(false);
 
             let notice_error = snapshot
@@ -257,8 +317,15 @@ pub(super) fn show_hands_off_dialog(app: &Rc<App>) {
                 .as_deref()
                 .filter(|notice| notice.to_ascii_lowercase().contains("autostart"))
                 .map(str::to_string);
-            let integration_error = app.integration_error();
-            if let Some(error) = integration_error.or(notice_error) {
+            let mut errors = Vec::new();
+            if let Some(error) = app.integration_error() {
+                errors.push(error);
+            }
+            if let Some(error) = notice_error {
+                errors.push(error);
+            }
+            if !errors.is_empty() {
+                let error = errors.join("\n");
                 if error_label.text() != error {
                     error_label.set_text(&error);
                 }

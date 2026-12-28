@@ -11,9 +11,10 @@
 
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 
@@ -43,12 +44,14 @@ const DETECT_REFINE_RADIUS: usize = 24;
 /// Minimum absolute normalized correlation accepted as a played click.
 const MIN_CLICK_SCORE: f64 = 0.25;
 const MIN_PEAK_SEPARATION_S: f64 = 0.12;
-/// Reject a run when repeated clicks for one listener disagree badly.
-const MAX_TARGET_JITTER_MS: f64 = 150.0;
+/// Reject a run when repeated clicks for one listener disagree more than
+/// this. The recommendation is rounded to 5 ms, so a wide spread means the
+/// median cannot be trusted even if only one click is an outlier.
+const MAX_TARGET_JITTER_MS: f64 = 50.0;
 /// Sync-delay slider step and profile limit.
 const DELAY_STEP_MS: u32 = 5;
 
-const MEASURE_CLIENT: &str = "duet_measure";
+const MEASURE_CLIENT_PREFIX: &str = "duet_measure";
 const MEASURE_PLAY_STREAM: &str = "duet_measure_play";
 
 /// One input source offered for measurement.
@@ -67,6 +70,24 @@ impl CaptureSource {
             format!("{} (microphone / input)", self.description)
         }
     }
+}
+
+/// Human labels for the input picker, disambiguated with the underlying
+/// source name when two sources share the same description/type.
+pub fn source_labels(sources: &[CaptureSource]) -> Vec<String> {
+    let base: Vec<String> = sources.iter().map(CaptureSource::label).collect();
+    sources
+        .iter()
+        .enumerate()
+        .map(|(index, source)| {
+            let label = &base[index];
+            if base.iter().filter(|other| *other == label).count() > 1 {
+                format!("{label} — {}", source.name)
+            } else {
+                label.clone()
+            }
+        })
+        .collect()
 }
 
 /// One headphone path to measure.
@@ -130,21 +151,33 @@ pub fn measure<F: FnMut(&str)>(
         bail!("no input source selected");
     }
     check_cancel(cancel)?;
+    let unique_targets = dedupe_targets(targets);
     progress("Checking outputs…");
-    let sink_ids: Vec<u32> = targets
+    let sinks = parse_sinks(&pactl(&["list", "sinks"])?);
+    check_cancel(cancel)?;
+    let sink_ids: Vec<u32> = unique_targets
         .iter()
-        .map(|target| sink_index(&target.sink))
+        .map(|target| {
+            sinks
+                .iter()
+                .find(|sink| sink.name == target.sink)
+                .map(|sink| sink.id)
+                .ok_or_else(|| anyhow::anyhow!("output “{}” is not available", target.sink))
+        })
         .collect::<Result<_>>()?;
     let template = click_template(SAMPLE_RATE);
     let packet = click_packet(&template);
 
     // One persistent playback stream is moved between the headphone sinks so
-    // every click shares the same playback pipeline/buffering behaviour.
-    let mut player = ChildGuard::spawn(
+    // every click shares the same playback pipeline/buffering behaviour. The
+    // per-run client name keeps us from latching onto an unrelated or stale
+    // stream with the same generic names.
+    let client_name = format!("{MEASURE_CLIENT_PREFIX}_{}", unique_measure_run());
+    let mut player = Player::spawn(
         Command::new("pacat")
             .arg("--playback")
             .arg("--client-name")
-            .arg(MEASURE_CLIENT)
+            .arg(&client_name)
             .arg("--stream-name")
             .arg(MEASURE_PLAY_STREAM)
             .arg("--raw")
@@ -153,32 +186,27 @@ pub fn measure<F: FnMut(&str)>(
             .arg(format!("--channels={CHANNELS}"))
             .arg("--latency-msec=25")
             .arg("--process-time-msec=10")
-            .arg("--volume=49152")
+            .arg("--volume=32768")
             .arg("--device")
-            .arg(&targets[0].sink)
+            .arg(&unique_targets[0].sink)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null()),
         "pacat (install pulseaudio-utils)",
     )?;
-    let mut stdin = player
-        .child
-        .as_mut()
-        .and_then(|child| child.stdin.take())
-        .context("test player stdin is missing")?;
     progress("Connecting to the audio server…");
-    let stream_index = wait_for_stream(&mut player, cancel)?;
+    let stream_index = wait_for_stream(&mut player, &client_name, cancel)?;
 
     // Wake every Bluetooth/output sink first; this also keeps the stream warm
     // before the recording starts.
-    for (index, target) in targets.iter().enumerate() {
+    for (index, target) in unique_targets.iter().enumerate() {
         check_cancel(cancel)?;
         progress(&format!("Waking {}…", target.name));
         if index > 0 {
             move_stream(stream_index, sink_ids[index])?;
         }
         sleep_cancel(SINK_SETTLE, cancel)?;
-        write_packet(&mut stdin, &packet)?;
+        player.write_packet(&packet, cancel)?;
         sleep_cancel(WARMUP_SETTLE, cancel)?;
     }
 
@@ -191,8 +219,8 @@ pub fn measure<F: FnMut(&str)>(
     }
 
     let mut events: Vec<(usize, f64)> = Vec::new();
-    let mut current_sink = targets.len() - 1;
-    for (index, target) in targets.iter().enumerate() {
+    let mut current_sink = unique_targets.len() - 1;
+    for (index, target) in unique_targets.iter().enumerate() {
         check_cancel(cancel)?;
         if current_sink != index {
             move_stream(stream_index, sink_ids[index])?;
@@ -210,8 +238,7 @@ pub fn measure<F: FnMut(&str)>(
                 click + 1,
                 CLICKS_PER_TARGET
             ));
-            let write_instant = Instant::now();
-            write_packet(&mut stdin, &packet)?;
+            let write_instant = player.write_packet(&packet, cancel)?;
             events.push((index, write_instant.duration_since(rec_start).as_secs_f64()));
             sleep_cancel(CLICK_SPACING, cancel)?;
         }
@@ -219,33 +246,80 @@ pub fn measure<F: FnMut(&str)>(
     sleep_cancel(TAIL_WAIT, cancel)?;
     progress("Analyzing clicks…");
     let data = recorder.stop();
-    drop(stdin);
     player.stop();
     check_cancel(cancel)?;
     if data.is_empty() {
         bail!("no audio was recorded from the selected input — check that it is connected and not muted");
     }
     let samples = decode_pcm(&data);
-    analyze_recording(&samples, SAMPLE_RATE, targets, &events)
+    let results = analyze_recording(&samples, SAMPLE_RATE, &unique_targets, &events)?;
+    expand_results(targets, &unique_targets, &results)
 }
 
-struct ChildGuard {
+/// Ensure audio helper processes die with Duet even on crash/SIGKILL or when
+/// a blocked pipe would otherwise delay cancellation.
+fn configure_child(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `pre_exec` only calls async-signal-safe `prctl(2)` and formats no
+    // data; it runs after fork and before exec in the child.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+type WriteResult = std::result::Result<(), String>;
+type WriteJob = (Vec<u8>, mpsc::Sender<WriteResult>);
+
+/// Persistent pacat process with an async stdin writer. All writes are waited
+/// on with cancellation polling, so a stalled audio server can never wedge the
+/// measurement worker or keep `pacat`/`parec` alive after the dialog is closed.
+struct Player {
     child: Option<Child>,
+    stdin_tx: Option<mpsc::Sender<WriteJob>>,
+    writer: Option<JoinHandle<()>>,
 }
 
-impl ChildGuard {
+impl Player {
     fn spawn(command: &mut Command, what: &str) -> Result<Self> {
-        let child = command
+        configure_child(command);
+        let mut child = command
             .spawn()
             .with_context(|| format!("could not start {what}"))?;
-        Ok(Self { child: Some(child) })
-    }
-
-    fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        let stdin = child.stdin.take();
+        // Hold the child before fallible setup so a missing pipe or failed
+        // writer thread still kills and reaps it.
+        let mut player = Self {
+            child: Some(child),
+            stdin_tx: None,
+            writer: None,
+        };
+        let mut stdin = stdin.context("test player stdin is missing")?;
+        let (tx, rx) = mpsc::channel::<WriteJob>();
+        let writer = thread::Builder::new()
+            .name("duet-measure-writer".to_string())
+            .spawn(move || {
+                while let Ok((packet, done)) = rx.recv() {
+                    let result = stdin
+                        .write_all(&packet)
+                        .and_then(|_| stdin.flush())
+                        .map_err(|err| {
+                            format!("could not send the test click to the audio server: {err}")
+                        });
+                    let failed = result.is_err();
+                    if done.send(result).is_err() || failed {
+                        break;
+                    }
+                }
+            })
+            .context("could not start the test player writer")?;
+        player.stdin_tx = Some(tx);
+        player.writer = Some(writer);
+        Ok(player)
     }
 
     fn exited(&mut self) -> Result<Option<std::process::ExitStatus>> {
@@ -254,9 +328,42 @@ impl ChildGuard {
             None => Ok(None),
         }
     }
+
+    fn write_packet(&self, packet: &[u8], cancel: &AtomicBool) -> Result<Instant> {
+        check_cancel(cancel)?;
+        let tx = self
+            .stdin_tx
+            .as_ref()
+            .context("the test player is not running")?;
+        let (done_tx, done_rx) = mpsc::channel::<WriteResult>();
+        tx.send((packet.to_vec(), done_tx))
+            .map_err(|_| anyhow::anyhow!("the test player stopped unexpectedly"))?;
+        loop {
+            check_cancel(cancel)?;
+            match done_rx.recv_timeout(CANCEL_POLL) {
+                Ok(Ok(())) => return Ok(Instant::now()),
+                Ok(Err(message)) => bail!("{message}"),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("the test player stopped while sending a click")
+                }
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stdin_tx.take();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
 }
 
-impl Drop for ChildGuard {
+impl Drop for Player {
     fn drop(&mut self) {
         self.stop();
     }
@@ -269,7 +376,8 @@ struct Recorder {
 
 impl Recorder {
     fn start(source: &str) -> Result<Self> {
-        let mut child = Command::new("parec")
+        let mut command = Command::new("parec");
+        command
             .arg("--raw")
             .arg("--format=s16le")
             .arg(format!("--rate={SAMPLE_RATE}"))
@@ -280,7 +388,9 @@ impl Recorder {
             .arg(source)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        configure_child(&mut command);
+        let mut child = command
             .spawn()
             .context("could not start parec (install pulseaudio-utils)")?;
         let stdout = child.stdout.take();
@@ -363,31 +473,22 @@ fn pactl(args: &[&str]) -> Result<String> {
     )
 }
 
-fn sink_index(name: &str) -> Result<u32> {
-    let sinks = pactl(&["list", "sinks"])?;
-    parse_sinks(&sinks)
-        .into_iter()
-        .find(|sink| sink.name == name)
-        .map(|sink| sink.id)
-        .ok_or_else(|| anyhow::anyhow!("output “{name}” is not available"))
-}
-
-fn find_measure_stream() -> Result<Option<u32>> {
+fn find_measure_stream(client_name: &str) -> Result<Option<u32>> {
     let inputs = pactl(&["list", "sink-inputs"])?;
     Ok(parse_sink_inputs(&inputs)
         .into_iter()
         .find(|input| {
-            input.props.get("application.name").map(String::as_str) == Some(MEASURE_CLIENT)
+            input.props.get("application.name").map(String::as_str) == Some(client_name)
                 && input.props.get("media.name").map(String::as_str) == Some(MEASURE_PLAY_STREAM)
         })
         .map(|input| input.index))
 }
 
-fn wait_for_stream(player: &mut ChildGuard, cancel: &AtomicBool) -> Result<u32> {
+fn wait_for_stream(player: &mut Player, client_name: &str, cancel: &AtomicBool) -> Result<u32> {
     let started = Instant::now();
     loop {
         check_cancel(cancel)?;
-        if let Some(index) = find_measure_stream()? {
+        if let Some(index) = find_measure_stream(client_name)? {
             return Ok(index);
         }
         if let Some(status) = player.exited()? {
@@ -410,13 +511,15 @@ fn move_stream(stream_index: u32, sink_index: u32) -> Result<()> {
     .map(|_| ())
 }
 
-fn write_packet(stdin: &mut impl Write, packet: &[u8]) -> Result<()> {
-    stdin
-        .write_all(packet)
-        .context("could not send the test click to the audio server")?;
-    stdin
-        .flush()
-        .context("could not flush the test click to the audio server")
+static MEASURE_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_measure_run() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let seq = MEASURE_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}_{}_{}", std::process::id(), nanos, seq)
 }
 
 /// Linear chirp with a Hann window: 15 ms from 1.2 kHz to 3.6 kHz.
@@ -576,6 +679,42 @@ fn detect_clicks(samples: &[f32], rate: u32, expected: usize) -> Result<Vec<f64>
     Ok(arrivals)
 }
 
+fn dedupe_targets(targets: &[MeasureTarget]) -> Vec<MeasureTarget> {
+    let mut unique: Vec<MeasureTarget> = Vec::new();
+    for target in targets {
+        if !unique.iter().any(|seen| seen.sink == target.sink) {
+            unique.push(target.clone());
+        }
+    }
+    unique
+}
+
+fn expand_results(
+    all: &[MeasureTarget],
+    unique: &[MeasureTarget],
+    results: &[MeasuredTarget],
+) -> Result<Vec<MeasuredTarget>> {
+    if results.len() != unique.len() {
+        bail!("measurement data is incomplete");
+    }
+    let mut out = Vec::with_capacity(all.len());
+    for target in all {
+        let index = unique
+            .iter()
+            .position(|seen| seen.sink == target.sink)
+            .ok_or_else(|| anyhow::anyhow!("internal measurement target was missing"))?;
+        let result = &results[index];
+        out.push(MeasuredTarget {
+            id: target.id.clone(),
+            name: target.name.clone(),
+            gap_ms: result.gap_ms,
+            suggested_delay_ms: result.suggested_delay_ms,
+            clipped: result.clipped,
+        });
+    }
+    Ok(out)
+}
+
 fn summarize(targets: &[MeasureTarget], metrics_ms: &[f64]) -> Result<Vec<MeasuredTarget>> {
     if targets.is_empty() || metrics_ms.len() != targets.len() {
         bail!("measurement data is incomplete");
@@ -616,7 +755,13 @@ fn analyze_recording(
         if *target_index >= targets.len() {
             bail!("internal measurement index was out of range");
         }
-        by_target[*target_index].push((arrival_s - write_offset_s) * 1000.0);
+        let offset_ms = (arrival_s - write_offset_s) * 1000.0;
+        if offset_ms < -20.0 {
+            bail!(
+                "the recorded clicks could not be matched to the played schedule — try again in a quieter room"
+            );
+        }
+        by_target[*target_index].push(offset_ms);
     }
     let mut metrics_ms = Vec::with_capacity(targets.len());
     for (index, target) in targets.iter().enumerate() {
@@ -816,9 +961,9 @@ mod tests {
             (1, 0.10 + 4.0 * spacing),
             (1, 0.10 + 5.0 * spacing),
         ];
-        // Target A's third click arrives 200 ms late; the spread exceeds the
-        // 150 ms jitter limit and must be reported instead of guessed.
-        let metrics = [0.300, 0.300, 0.500, 0.380, 0.380, 0.380];
+        // Target A's third click arrives 100 ms late; the spread exceeds the
+        // 50 ms jitter limit and must be reported instead of guessed.
+        let metrics = [0.300, 0.300, 0.400, 0.380, 0.380, 0.380];
         let clicks: Vec<(usize, f64)> = events
             .iter()
             .zip(metrics.iter())
@@ -831,6 +976,119 @@ mod tests {
             format!("{error:#}").contains("arrived inconsistently"),
             "unexpected error: {error:#}"
         );
+    }
+
+    #[test]
+    fn decodes_stereo_pcm_without_i16_overflow() {
+        let mut bytes = Vec::new();
+        for (left, right) in [(32767i16, 32767i16), (-32768, -32768), (16384, -16384)] {
+            bytes.extend_from_slice(&left.to_le_bytes());
+            bytes.extend_from_slice(&right.to_le_bytes());
+        }
+        let decoded = decode_pcm(&bytes);
+        assert_eq!(decoded.len(), 3);
+        assert!((decoded[0] - 32767.0 / 32768.0).abs() < 1e-6);
+        assert!((decoded[1] + 1.0).abs() < 1e-6);
+        assert!(decoded[2].abs() < 1e-6);
+    }
+
+    #[test]
+    fn duplicate_source_descriptions_are_disambiguated() {
+        let sources = vec![
+            CaptureSource {
+                name: "alsa_input.usb-a".to_string(),
+                description: "USB Audio".to_string(),
+                is_monitor: false,
+            },
+            CaptureSource {
+                name: "alsa_input.usb-b".to_string(),
+                description: "USB Audio".to_string(),
+                is_monitor: false,
+            },
+            CaptureSource {
+                name: "alsa_output.speaker.monitor".to_string(),
+                description: "Built-in Audio".to_string(),
+                is_monitor: true,
+            },
+        ];
+        let labels = source_labels(&sources);
+        assert!(labels[0].contains("alsa_input.usb-a"));
+        assert!(labels[1].contains("alsa_input.usb-b"));
+        assert_ne!(labels[0], labels[1]);
+        assert_eq!(labels[2], "Built-in Audio (monitor / loopback)");
+    }
+
+    #[test]
+    fn listeners_sharing_a_sink_get_one_measurement() {
+        let targets = vec![
+            MeasureTarget {
+                id: "a".to_string(),
+                name: "Milad".to_string(),
+                sink: "bluez_output.one".to_string(),
+            },
+            MeasureTarget {
+                id: "b".to_string(),
+                name: "Guest".to_string(),
+                sink: "bluez_output.two".to_string(),
+            },
+            MeasureTarget {
+                id: "c".to_string(),
+                name: "Extra".to_string(),
+                sink: "bluez_output.one".to_string(),
+            },
+        ];
+        let unique = dedupe_targets(&targets);
+        assert_eq!(unique.len(), 2);
+        let results = vec![
+            MeasuredTarget {
+                id: "a".to_string(),
+                name: "Milad".to_string(),
+                gap_ms: 20.0,
+                suggested_delay_ms: 20,
+                clipped: false,
+            },
+            MeasuredTarget {
+                id: "b".to_string(),
+                name: "Guest".to_string(),
+                gap_ms: 0.0,
+                suggested_delay_ms: 0,
+                clipped: false,
+            },
+        ];
+        let expanded = expand_results(&targets, &unique, &results).unwrap();
+        assert_eq!(expanded.len(), 3);
+        assert_eq!(expanded[0].suggested_delay_ms, 20);
+        assert_eq!(expanded[1].suggested_delay_ms, 0);
+        assert_eq!(expanded[2].id, "c");
+        assert_eq!(expanded[2].suggested_delay_ms, 20);
+        assert_eq!(expanded[2].name, "Extra");
+    }
+
+    #[test]
+    fn stalled_player_write_can_be_cancelled() {
+        let mut command = Command::new("sleep");
+        command
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_child(&mut command);
+        let player = Player::spawn(&mut command, "test player").unwrap();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let setter = {
+            let cancel = std::sync::Arc::clone(&cancel);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(150));
+                cancel.store(true, Ordering::Relaxed);
+            })
+        };
+        let packet = vec![0u8; 256 * 1024];
+        let started = Instant::now();
+        let error = player.write_packet(&packet, &cancel).unwrap_err();
+        assert!(format!("{error:#}").contains("Measurement cancelled"));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        setter.join().unwrap();
+        drop(player);
     }
 
     fn audit_sources() -> Vec<CaptureSource> {

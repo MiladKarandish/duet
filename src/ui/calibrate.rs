@@ -676,8 +676,6 @@ pub(super) fn show_calibration_dialog(app: &Rc<App>) {
 
     let controls_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     let start_button = gtk::Button::with_label("Start flash & click");
-    start_button.add_css_class("pill");
-    start_button.add_css_class("duet-secondary");
     start_button.add_css_class("suggested-action");
     start_button.set_valign(gtk::Align::Center);
     start_button.set_tooltip_text(Some("Play the click track and start flashing"));

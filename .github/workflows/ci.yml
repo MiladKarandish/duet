@@ -36,5 +36,8 @@ jobs:
       - name: Tests
         run: cargo test --locked
 
+      - name: Tests (headless)
+        run: cargo test --locked --no-default-features
+
       - name: Build (release)
         run: cargo build --release --locked

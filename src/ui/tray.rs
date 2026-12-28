@@ -12,7 +12,7 @@ use gtk::gio;
 use gtk::glib;
 use gtk::glib::prelude::*;
 
-use super::IntegrationEvent;
+use super::{IntegrationEvent, IntegrationEventKind};
 
 const ITEM_PATH: &str = "/StatusNotifierItem";
 const MENU_PATH: &str = "/MenuBar";
@@ -126,15 +126,21 @@ type MenuProps = HashMap<String, glib::Variant>;
 type MenuLayout = (i32, MenuProps, Vec<glib::Variant>);
 
 pub(super) struct TrayService {
+    id: u64,
     connection: gio::DBusConnection,
     service_name: String,
     registrations: Vec<gio::RegistrationId>,
 }
 
 impl TrayService {
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
     pub(super) fn start(tx: Sender<IntegrationEvent>) -> Result<Self> {
         let connection = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)
             .context("no session bus is available")?;
+        let id = super::next_integration_service_id();
         let service_name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
         let reply = connection
             .call_sync(
@@ -181,10 +187,16 @@ impl TrayService {
                 move |_conn, _sender, _path, _iface, method, _params, invocation| {
                     match method {
                         "Activate" => {
-                            let _ = item_tx.send(IntegrationEvent::TrayShow);
+                            let _ = item_tx.send(IntegrationEvent {
+                                service: id,
+                                kind: IntegrationEventKind::TrayShow,
+                            });
                         }
                         "SecondaryActivate" => {
-                            let _ = item_tx.send(IntegrationEvent::TrayToggleSession);
+                            let _ = item_tx.send(IntegrationEvent {
+                                service: id,
+                                kind: IntegrationEventKind::TrayToggleSession,
+                            });
                         }
                         _ => {}
                     }
@@ -246,6 +258,7 @@ impl TrayService {
             }
         };
         let menu_tx = tx.clone();
+        let menu_service_id = id;
         let menu_registration = connection
             .register_object(MENU_PATH, &menu_iface)
             .method_call(
@@ -290,7 +303,7 @@ impl TrayService {
                             let id: i32 = params.child_get(0);
                             let event_id: String = params.child_get(1);
                             if event_id == "clicked" {
-                                handle_menu_click(&menu_tx, id);
+                                handle_menu_click(&menu_tx, id, menu_service_id);
                             }
                             None
                         }
@@ -299,7 +312,7 @@ impl TrayService {
                                 params.child_get(0);
                             for (id, event_id, _, _) in events {
                                 if event_id == "clicked" {
-                                    handle_menu_click(&menu_tx, id);
+                                    handle_menu_click(&menu_tx, id, menu_service_id);
                                 }
                             }
                             Some((Vec::<i32>::new(),).to_variant())
@@ -354,6 +367,7 @@ impl TrayService {
         }
 
         Ok(Self {
+            id,
             connection,
             service_name,
             registrations: vec![item_registration, menu_registration],
@@ -384,19 +398,17 @@ fn release_bus_name(connection: &gio::DBusConnection, service_name: &str) {
     );
 }
 
-fn handle_menu_click(tx: &Sender<IntegrationEvent>, id: i32) {
-    match id {
-        1 => {
-            let _ = tx.send(IntegrationEvent::TrayShow);
-        }
-        2 => {
-            let _ = tx.send(IntegrationEvent::TrayToggleSession);
-        }
-        3 => {
-            let _ = tx.send(IntegrationEvent::TrayQuit);
-        }
-        _ => {}
-    }
+fn handle_menu_click(tx: &Sender<IntegrationEvent>, id: i32, service_id: u64) {
+    let kind = match id {
+        1 => IntegrationEventKind::TrayShow,
+        2 => IntegrationEventKind::TrayToggleSession,
+        3 => IntegrationEventKind::TrayQuit,
+        _ => return,
+    };
+    let _ = tx.send(IntegrationEvent {
+        service: service_id,
+        kind,
+    });
 }
 
 fn leaf(id: i32, label: &str) -> MenuLayout {
@@ -445,4 +457,44 @@ fn item_props(id: i32) -> Option<MenuProps> {
         .into_iter()
         .find(|(item_id, _, _)| *item_id == id)
         .map(|(_, props, _)| props)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn menu_layout_exposes_expected_actions() {
+        let (_, _, children) = root_layout(1);
+        assert_eq!(children.len(), 4);
+        let labels: Vec<String> = all_items()
+            .into_iter()
+            .filter_map(|(id, props, _)| {
+                (id > 0)
+                    .then(|| props.get("label").and_then(|value| value.str()))
+                    .flatten()
+                    .map(str::to_string)
+            })
+            .collect();
+        assert!(labels.iter().any(|label| label == "Show Duet"));
+        assert!(labels
+            .iter()
+            .any(|label| label == "Start / End Movie Night"));
+        assert!(labels.iter().any(|label| label == "Quit Duet"));
+    }
+
+    #[test]
+    fn menu_clicks_map_to_service_events() {
+        let (tx, rx) = mpsc::channel();
+        handle_menu_click(&tx, 2, 42);
+        let event = rx.recv().unwrap();
+        assert_eq!(event.service, 42);
+        assert!(matches!(
+            event.kind,
+            IntegrationEventKind::TrayToggleSession
+        ));
+        handle_menu_click(&tx, 99, 42);
+        assert!(rx.try_recv().is_err());
+    }
 }

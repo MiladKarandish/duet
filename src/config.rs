@@ -160,7 +160,7 @@ mod tests {
         assert_eq!(loaded.hands_off, config.hands_off);
 
         // Configs written before Hands-off Movie Night existed load with all
-        // three switches off.
+        // five switches off.
         fs::write(
             &path,
             r#"{
@@ -176,6 +176,31 @@ mod tests {
         assert_eq!(loaded.hands_off, crate::model::HandsOffSettings::default());
         assert!(!loaded.hands_off.start_at_login);
         assert!(!loaded.hands_off.close_to_background);
+        assert!(!loaded.hands_off.auto_session);
+        assert!(!loaded.hands_off.tray_icon);
+        assert!(!loaded.hands_off.global_shortcuts);
+
+        // Configs with the original three-field hands_off block gain the new
+        // desktop-integration switches as off.
+        fs::write(
+            &path,
+            r#"{
+              "version": 1,
+              "active_profile": "legacy3",
+              "profiles": [
+                { "id": "legacy3", "name": "Legacy 3", "listeners": [] }
+              ],
+              "hands_off": {
+                "start_at_login": true,
+                "close_to_background": true,
+                "auto_session": false
+              }
+            }"#,
+        )
+        .unwrap();
+        let loaded = load_from(&path).unwrap();
+        assert!(loaded.hands_off.start_at_login);
+        assert!(loaded.hands_off.close_to_background);
         assert!(!loaded.hands_off.auto_session);
         assert!(!loaded.hands_off.tray_icon);
         assert!(!loaded.hands_off.global_shortcuts);

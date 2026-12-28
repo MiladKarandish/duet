@@ -98,7 +98,7 @@ stays device-agnostic.
 | Piece | Mechanism | Notes |
 |---|---|---|
 | Mix sink | `pw-cli create-node adapter` → `support.null-audio-sink`, `object.linger=true`, 48 kHz stereo, description `Duet Movie Night`, name `duet_mix` | Created at session start, destroyed with `pw-cli destroy <id>` on stop. |
-| Per-listener path | `pw-loopback --name duet_<id> -C duet_mix.monitor -P <device-sink> --delay <sec>` | One child process per listener. Playback stream appears as `output.duet_<id>`. |
+| Per-listener path | `pw-loopback --name=duet_<id> --capture=duet_mix --capture-props={"stream.capture.sink":true} --playback=<device-sink> --delay <sec>` | One child process per listener. `stream.capture.sink=true` makes the mix sink capture as a sink monitor. Playback stream appears as `output.duet_<id>`. |
 | Per-listener volume / mute | Loopback playback stream volume via `pactl set-sink-input-volume` / `set-sink-input-mute` (looked up by `node.name = output.duet_<id>`) | Independent of device volume; device volume/hardware buttons stay untouched. |
 | Master volume | `duet_mix` sink volume | Media keys while Duet is default sink scale the whole session. |
 | Default sink | `pactl set-default-sink duet_mix`; remember previous default; restore on stop only if we still own it | |
@@ -209,17 +209,20 @@ A single calm window, native GNOME look:
   non-48 kHz rate, or shared-adapter mismatch.
 - **Menu:** New / Rename / Delete Profile, Play Movie on All Headphones…,
   Playing Apps…, Phone Remote…, Re-sync Audio, Lip Sync…, Calibrate Sync…,
-  Hands-off Movie Night…, About, Quit Duet. Closing the window ends an active
-  session cleanly, or hides Duet when background mode is enabled.
+  Measure Latency…, Hands-off Movie Night…, About, Quit Duet. Closing the
+  window ends an active session cleanly, or hides Duet when background mode is
+  enabled.
 - **Hands-off Movie Night…** dialog: saved switches for **Start Duet at
   login** (XDG autostart entry launching `duet --background`), **Keep running
   in the background** (window close hides; Quit Duet exits), and **Auto-start
   with headphones** (start when every assigned headphone is connected, end an
   auto-managed session after a five-second disconnect grace, start from a
   headphone-disconnect/reconnect or manual re-arm after a manual End Movie
-  Night). Shows live readiness reasons and any autostart write error.
+  Night). Shows live readiness reasons and any autostart write error. Optional
+  desktop-integration switches add a best-effort StatusNotifier tray icon and
+  XDG-portal global shortcuts (`tray_icon`, `global_shortcuts`).
 - **Icons/art:** custom app icon (two overlapping headphone arcs forming a
-  duet mark), monochrome symbolic icon for the tray later.
+  duet mark), monochrome symbolic icon used for the tray indicator.
 - Dark/light follow the system Adwaita theme; no custom chrome. Keyboard
   accessible, sensible labels, no tiny hit targets.
 
@@ -274,21 +277,23 @@ src/
   tone.rs            WAV generator (sync ticks)
   worker.rs          engine worker thread; command channel + snapshot channel
   ui/                GTK4/libadwaita front-end (window, listener cards, dialogs, CSS)
+  ui/calibrate.rs    flash-&-click sync calibration wizard
   ui/measure_ui.rs   microphone/loopback latency measurement dialog
   ui/hands_off_ui.rs Hands-off Movie Night settings dialog
+  ui/style.css       small custom CSS layer on top of Adwaita
   ui/tray.rs         best-effort StatusNotifierItem + DBusMenu tray icon
   ui/shortcuts.rs    best-effort XDG GlobalShortcuts portal client
   cli.rs             CLI rendering + command handlers
 data/                .desktop, app icon, AppStream metainfo
-scripts/             install.sh, smoke-test.sh
+scripts/             install.sh, package.sh, smoke-test.sh
 ```
 
 Dependencies kept lean and deliberate: `serde`, `serde_json`, `clap`,
-`anyhow`, `gtk4`, `libadwaita`, `glib` (from the gtk-rs family), `async-channel`.
+`anyhow`, `libc`, `ctrlc`, `gtk4`, `libadwaita`, `async-channel`.
 
 ---
 
-## 8. Roadmap & status (as of 2026-12-27)
+## 8. Roadmap & status (as of 2026-12-28)
 
 ### Phase 0 — Foundation ✅
 - [x] Repo, design doc, license, workspace
@@ -393,9 +398,10 @@ Life Note 3i path compensates for the LDAC headset arriving later.
       `Ctrl+L` Lip Sync dialog
 - [x] **Measure Latency…** microphone/loopback relative calibration: input
       source picker (microphones first, monitors labeled), requires every
-      listener's assigned headphone connected, plays three chirps directly to
-      each headphone sink via one moved persistent `pacat` stream, captures
-      with `parec`, detects chirps by normalized matched filtering (polarity
+      listener's assigned headphone connected, plays a warm-up chirp and then
+      three measured chirps directly to each unique headphone sink via one
+      moved persistent, per-run-identified `pacat` stream, captures with
+      `parec`, detects chirps by normalized matched filtering (polarity
       independent, noise tolerant) and reports each headphone's gap vs the
       slowest plus a suggested 5 ms-step Sync delay (capped at 600 ms).
       Applying replaces profile delays through the normal engine command
@@ -558,8 +564,9 @@ screenshots were refreshed; the real config and volumes were untouched.
 
 **Measured latency validation.** Unit tests cover source parsing (mic vs
 monitor), chirp synthesis, noise/inverted-polarity chirp detection, median
-analysis of repeated clicks, recommendation rounding/capping and rejection of
-missing/inconsistent clicks. A live end-to-end run used two virtual output
+analysis of repeated clicks, recommendation rounding/capping, stereo PCM
+decoding, duplicate source/sink handling, stalled-player cancellation and
+rejection of missing/inconsistent clicks. A live end-to-end run used two virtual output
 sinks—Fast Path direct and Slow Path routed through a `pw-loopback` with an
 artificial **120 ms** delay—and `measure_mix.monitor` as the input. The
 dialog measured **123 ms** earlier and recommended **125 ms** (nearest 5 ms)
@@ -586,7 +593,7 @@ on disable. The temporary GNOME shortcut registration and temp profiles were
 cleaned up afterwards; the real profile/volumes and default audio state were
 untouched.
 
-**Hands-off Movie Night validation.** The 120-test suite (118 without the
+**Hands-off Movie Night validation.** The 128-test suite (122 without the
 GUI) includes `hands_off` unit tests for readiness/reasons, auto-start,
 transient-failure retry, disconnect grace + reconnect, manual-stop
 suppression/re-arm, partial-session hand-off, disabling while running,
@@ -609,9 +616,9 @@ launch`, the menu's Quit Duet path, and relative/hyphenated movie paths.
   complete cleanup and restored default sink.
 - **UI:** launch under the session (or Xvfb in CI where feasible), GNOME
   screenshot for visual review, check states via scripted flows.
-- **CI:** `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`,
-  `cargo build --release` on Ubuntu 26.04 with `libgtk-4-dev`,
-  `libadwaita-1-dev`.
+- **CI:** `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` (GUI
+  and `--no-default-features`), `cargo build --release` on Ubuntu 24.04 with
+  `libgtk-4-dev`, `libadwaita-1-dev`.
 
 ---
 

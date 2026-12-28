@@ -12,8 +12,11 @@
     </p>
     <p>
       Hands-off Movie Night can launch Duet at login, keep it running in the
-      background, start and end sessions as your headphones connect, and open a
-      movie in mpv on every pair of headphones with the right lip-sync offset.
+      background, start and end sessions as your headphones connect, and play a
+      movie in mpv through every pair of headphones with the right lip-sync
+      offset. Optional desktop integration adds a tray icon and global
+      shortcuts, and Measure Latency uses a microphone or loopback to suggest
+      per-headphone sync delays.
     </p>
     <p>
       It runs natively on PipeWire: a temporary virtual output collects the
@@ -36,9 +39,9 @@
     <category>Audio</category>
   </categories>
   <releases>
-    <release version="0.1.0" date="2026-12-26">
+    <release version="0.1.0" date="2026-12-28">
       <description>
-        <p>First release: shared movie-night sessions, per-listener volume and delay, test tone, profiles, quality diagnostics and a GTK4 interface.</p>
+        <p>Movie-night sessions with shared headphone audio, per-listener volume and delay, test tone, profiles and quality diagnostics. Includes flash-&amp;-click and microphone/loopback measured latency calibration, Lip Sync and mpv movie playback, Hands-off Movie Night with optional tray icon and global shortcuts, per-app routing, and a local-network phone remote.</p>
       </description>
     </release>
   </releases>

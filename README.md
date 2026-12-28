@@ -111,11 +111,11 @@ built natively on PipeWire with a calm GTK4 / libadwaita interface.
 ```bash
 # Ubuntu 24.04+ / Debian 13+
 sudo apt install libgtk-4-dev libadwaita-1-dev \
-     pipewire pipewire-pulse wireplumber pulseaudio-utils
+     pipewire pipewire-pulse wireplumber pulseaudio-utils mpv
 # Fedora
-sudo dnf install gtk4-devel libadwaita-devel pipewire-utils
+sudo dnf install gtk4-devel libadwaita-devel pipewire-utils mpv
 # Arch
-sudo pacman -S gtk4 libadwaita pipewire pipewire-pulse libpulse
+sudo pacman -S gtk4 libadwaita pipewire pipewire-pulse libpulse mpv
 ```
 
 Install Rust with [rustup](https://rustup.rs) if you do not have it yet.
@@ -143,6 +143,11 @@ relocatable `.tar.gz`):
 ```bash
 ./scripts/package.sh
 ```
+
+The `.deb` uses an absolute launcher path. When extracting the relocatable
+tarball yourself (for example into `~/.local`), make sure its `bin` directory
+is in the desktop `PATH` so the bundled `Exec=duet %f` launcher resolves;
+`scripts/install.sh` writes an absolute `Exec=` line for you instead.
 
 Pushing a `v*` tag runs the release workflow and attaches both artifacts to a
 GitHub Release.
@@ -342,8 +347,10 @@ your ears.
    cable) is best; a PipeWire/PulseAudio monitor source measures only the
    software path, not Bluetooth transport latency.
 2. Place the microphone where it can hear all the headphones, keep the room
-   quiet, set a comfortable volume and press **Measure**. Duet plays three
-   short chirps directly to each headphone in turn and records them.
+   quiet, set each headphone to a comfortable level and press **Measure**.
+   Duet plays a gentle warm-up chirp and then three short measured chirps
+   directly to each headphone in turn and records them. (Test clicks play at a
+   fixed moderate level and require Movie Night to be stopped.)
 3. Results show how many milliseconds earlier each headphone arrives than the
    slowest one and a suggested **Sync delay** (rounded to 5 ms, capped at
    600 ms). Press **Apply delays** to replace the current profile's

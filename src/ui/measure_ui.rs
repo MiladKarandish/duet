@@ -16,8 +16,12 @@ use libadwaita::prelude::*;
 use super::App;
 use crate::engine::Snapshot;
 use crate::hands_off::{headphones_ready, unready_reasons};
-use crate::measure::{CaptureSource, MeasureTarget, MeasuredTarget};
+use crate::measure::{source_labels, CaptureSource, MeasureTarget, MeasuredTarget};
 use crate::worker::EngineCommand;
+
+const MEASURE_INSTRUCTIONS: &str = "Place the microphone where it can hear every headphone, keep the room quiet, and set each headphone to a comfortable level before measuring. Test clicks play at a fixed moderate level.";
+
+type SourceResult = std::result::Result<Vec<CaptureSource>, String>;
 
 enum WorkerMsg {
     Progress(String),
@@ -41,9 +45,17 @@ pub(super) struct MeasureUi {
     poll_id: RefCell<Option<glib::SourceId>>,
     readiness_id: RefCell<Option<glib::SourceId>>,
     results: RefCell<Option<Vec<MeasuredTarget>>>,
+    sources_loading: Cell<bool>,
+    source_rx: RefCell<Option<Receiver<SourceResult>>>,
 }
 
 fn targets_from_snapshot(snapshot: &Snapshot) -> Result<Vec<MeasureTarget>, String> {
+    if snapshot.session.running {
+        return Err(
+            "End Movie Night before measuring latency — test clicks play directly through each headphone."
+                .to_string(),
+        );
+    }
     let reasons = unready_reasons(&snapshot.profile, &snapshot.devices);
     if !reasons.is_empty() {
         return Err(format!(
@@ -77,38 +89,49 @@ pub(super) fn show_measure_dialog(app: &Rc<App>) {
         return;
     };
 
-    let (sources, source_error) = match crate::measure::list_sources() {
-        Ok(sources) => (sources, None),
-        Err(err) => (
-            Vec::new(),
-            Some(format!("Could not list input sources: {err:#}")),
-        ),
-    };
-    let labels: Vec<String> = if sources.is_empty() {
-        vec!["No input sources found".to_string()]
+    let demo = app.is_demo();
+    let mut source_rx = None;
+    let mut sources_loading = false;
+    let source_error = if demo {
+        Some(
+            "Latency measurement needs real audio devices — start Duet normally to measure."
+                .to_string(),
+        )
     } else {
-        sources.iter().map(CaptureSource::label).collect()
+        let (tx, rx) = mpsc::channel::<SourceResult>();
+        match thread::Builder::new()
+            .name("duet-measure-sources".to_string())
+            .spawn(move || {
+                let result = crate::measure::list_sources()
+                    .map_err(|err| format!("could not list input sources: {err:#}"));
+                let _ = tx.send(result);
+            }) {
+            Ok(_) => {
+                source_rx = Some(rx);
+                sources_loading = true;
+                None
+            }
+            Err(err) => Some(format!("Could not list input sources: {err}")),
+        }
     };
-    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let source_dropdown = gtk::DropDown::from_strings(&label_refs);
+    let initial_dropdown_label = if sources_loading {
+        "Loading input sources…"
+    } else {
+        "No input sources found"
+    };
+    let source_dropdown = gtk::DropDown::from_strings(&[initial_dropdown_label]);
     source_dropdown.set_hexpand(true);
     source_dropdown.set_tooltip_text(Some(
         "Microphone or loopback input used to hear the test clicks",
     ));
     source_dropdown
         .update_property(&[gtk::accessible::Property::Label("Measurement input source")]);
-    if sources.is_empty() {
-        source_dropdown.set_sensitive(false);
-    } else if let Ok(wanted) = std::env::var("DUET_MEASURE_SOURCE") {
-        if let Some(index) = sources.iter().position(|source| source.name == wanted) {
-            source_dropdown.set_selected(index as u32);
-        }
-    }
+    source_dropdown.set_sensitive(false);
 
     let dialog = adw::Dialog::builder()
         .title("Measure Latency")
         .content_width(640)
-        .content_height(600)
+        .content_height(500)
         .follows_content_size(false)
         .build();
 
@@ -174,7 +197,6 @@ pub(super) fn show_measure_dialog(app: &Rc<App>) {
     let cancel_button = gtk::Button::with_label("Cancel measurement");
     cancel_button.set_visible(false);
     let apply_button = gtk::Button::with_label("Apply delays");
-    apply_button.add_css_class("suggested-action");
     apply_button.set_sensitive(false);
     apply_button.set_tooltip_text(Some(
         "Replace each listener's Sync delay with the measured value",
@@ -187,9 +209,7 @@ pub(super) fn show_measure_dialog(app: &Rc<App>) {
     actions.append(&apply_button);
     content.append(&actions);
 
-    let status_label = gtk::Label::new(Some(
-        "Place the microphone where it can hear every headphone, keep the room quiet, and set a comfortable volume before measuring.",
-    ));
+    let status_label = gtk::Label::new(Some(MEASURE_INSTRUCTIONS));
     status_label.set_xalign(0.0);
     status_label.set_wrap(true);
     status_label.add_css_class("duet-small");
@@ -218,7 +238,7 @@ pub(super) fn show_measure_dialog(app: &Rc<App>) {
     let ui = Rc::new(MeasureUi {
         dialog: dialog.clone(),
         app: Rc::clone(app),
-        sources: RefCell::new(sources),
+        sources: RefCell::new(Vec::new()),
         source_dropdown: source_dropdown.clone(),
         readiness_label: readiness_label.clone(),
         status_label: status_label.clone(),
@@ -232,10 +252,14 @@ pub(super) fn show_measure_dialog(app: &Rc<App>) {
         poll_id: RefCell::new(None),
         readiness_id: RefCell::new(None),
         results: RefCell::new(None),
+        sources_loading: Cell::new(sources_loading),
+        source_rx: RefCell::new(source_rx),
     });
     if let Some(error) = source_error {
         ui.set_status(&error, true);
-    } else if ui.sources.borrow().is_empty() {
+    } else if sources_loading {
+        ui.set_status("Loading input sources…", false);
+    } else {
         ui.set_status(
             "No microphone or loopback input was found. Connect an input and reopen this dialog.",
             true,
@@ -293,6 +317,7 @@ pub(super) fn show_measure_dialog(app: &Rc<App>) {
             let Some(ui) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
+            ui.poll_sources();
             if !ui.running.get() {
                 ui.refresh_readiness();
             }
@@ -325,10 +350,18 @@ impl MeasureUi {
             }
             return;
         };
-        let ready = headphones_ready(&snapshot.profile, &snapshot.devices);
-        if ready {
+        if self.app.is_demo() {
+            self.readiness_label
+                .set_text("Latency measurement is unavailable in demo mode.");
+            self.readiness_label.remove_css_class("duet-status-error");
+        } else if snapshot.session.running {
             self.readiness_label.set_text(
-                "All assigned headphones are connected. Keep the room quiet and set a comfortable volume.",
+                "Movie Night is running — end it before measuring so movie audio does not mix with the test clicks.",
+            );
+            self.readiness_label.add_css_class("duet-status-error");
+        } else if headphones_ready(&snapshot.profile, &snapshot.devices) {
+            self.readiness_label.set_text(
+                "All assigned headphones are connected. Keep the room quiet; test clicks play at a fixed moderate level.",
             );
             self.readiness_label.remove_css_class("duet-status-error");
         } else {
@@ -344,14 +377,87 @@ impl MeasureUi {
             self.readiness_label.add_css_class("duet-status-error");
         }
         if !self.running.get() {
+            let loading = self.sources_loading.get();
             let have_source = !self.sources.borrow().is_empty();
-            self.measure_button.set_sensitive(ready && have_source);
-            self.source_dropdown.set_sensitive(have_source);
+            let can_measure = have_source
+                && !loading
+                && !self.app.is_demo()
+                && !snapshot.session.running
+                && headphones_ready(&snapshot.profile, &snapshot.devices);
+            self.measure_button.set_sensitive(can_measure);
+            self.source_dropdown
+                .set_sensitive(have_source && !loading && !self.app.is_demo());
+        }
+    }
+
+    fn poll_sources(self: &Rc<Self>) {
+        if !self.sources_loading.get() {
+            return;
+        }
+        let result = {
+            let rx = self.source_rx.borrow();
+            let Some(rx) = rx.as_ref() else {
+                self.sources_loading.set(false);
+                return;
+            };
+            match rx.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err("The input source list ended unexpectedly.".to_string())
+                }
+            }
+        };
+        self.sources_loading.set(false);
+        self.source_rx.borrow_mut().take();
+        match result {
+            Ok(sources) => {
+                let labels = if sources.is_empty() {
+                    vec!["No input sources found".to_string()]
+                } else {
+                    source_labels(&sources)
+                };
+                let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                let model = gtk::StringList::new(&label_refs);
+                self.source_dropdown.set_model(Some(&model));
+                let empty = sources.is_empty();
+                let selected = if empty {
+                    0
+                } else {
+                    std::env::var("DUET_MEASURE_SOURCE")
+                        .ok()
+                        .and_then(|wanted| sources.iter().position(|source| source.name == wanted))
+                        .unwrap_or(0) as u32
+                };
+                self.source_dropdown.set_selected(selected);
+                self.source_dropdown.set_sensitive(!empty);
+                if empty {
+                    self.set_status(
+                        "No microphone or loopback input was found. Connect an input and reopen this dialog.",
+                        true,
+                    );
+                } else if self.status_label.text() == "Loading input sources…" {
+                    self.set_status(MEASURE_INSTRUCTIONS, false);
+                }
+                *self.sources.borrow_mut() = sources;
+            }
+            Err(message) => {
+                *self.sources.borrow_mut() = Vec::new();
+                self.source_dropdown.set_sensitive(false);
+                self.set_status(&message, true);
+            }
         }
     }
 
     fn start_measure(self: &Rc<Self>) {
         if self.running.get() {
+            return;
+        }
+        if self.app.is_demo() {
+            self.set_status(
+                "Latency measurement needs real audio devices — start Duet normally to measure.",
+                true,
+            );
             return;
         }
         let Some(snapshot) = self.app.snapshot() else {
@@ -377,7 +483,9 @@ impl MeasureUi {
             self.results_box.remove(&child);
         }
         self.apply_button.set_sensitive(false);
+        self.apply_button.remove_css_class("suggested-action");
         self.apply_button.set_label("Apply delays");
+        self.measure_button.add_css_class("suggested-action");
         self.set_status("Starting measurement…", false);
         self.running.set(true);
         self.measure_button.set_sensitive(false);
@@ -464,6 +572,8 @@ impl MeasureUi {
                 let clipped = items.iter().any(|item| item.clipped);
                 self.render_results(&items);
                 *self.results.borrow_mut() = Some(items);
+                self.measure_button.remove_css_class("suggested-action");
+                self.apply_button.add_css_class("suggested-action");
                 self.apply_button.set_sensitive(true);
                 let message = if clipped {
                     "Measurement complete. The largest gap exceeded the 600 ms delay limit, so delays were capped."
@@ -473,9 +583,15 @@ impl MeasureUi {
                 self.set_status(message, false);
             }
             Err(message) if message == "Measurement cancelled" => {
+                self.measure_button.add_css_class("suggested-action");
+                self.apply_button.remove_css_class("suggested-action");
                 self.set_status("Measurement cancelled.", false);
             }
-            Err(message) => self.set_status(&message, true),
+            Err(message) => {
+                self.measure_button.add_css_class("suggested-action");
+                self.apply_button.remove_css_class("suggested-action");
+                self.set_status(&message, true);
+            }
         }
         self.refresh_readiness();
     }
@@ -551,7 +667,13 @@ impl MeasureUi {
         self.set_status("Cancelling…", false);
     }
 
-    fn shutdown(&self) {
+    pub(super) fn cancel_running(&self) {
+        if self.running.get() {
+            self.cancel_measure();
+        }
+    }
+
+    pub(super) fn shutdown(&self) {
         if let Some(flag) = self.cancel_flag.borrow().as_ref() {
             flag.store(true, Ordering::Relaxed);
         }
@@ -562,5 +684,6 @@ impl MeasureUi {
             id.remove();
         }
         self.receiver.borrow_mut().take();
+        self.source_rx.borrow_mut().take();
     }
 }

@@ -10,6 +10,7 @@ mod tray;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -116,13 +117,25 @@ struct Widgets {
 }
 
 #[derive(Debug, Clone)]
-pub(super) enum IntegrationEvent {
+pub(super) struct IntegrationEvent {
+    pub(super) service: u64,
+    pub(super) kind: IntegrationEventKind,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum IntegrationEventKind {
     TrayShow,
     TrayToggleSession,
     TrayQuit,
     ShortcutPressed(String),
     ShortcutsBound,
     ShortcutsError(String),
+}
+
+static NEXT_INTEGRATION_SERVICE: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_integration_service_id() -> u64 {
+    NEXT_INTEGRATION_SERVICE.fetch_add(1, Ordering::Relaxed)
 }
 
 struct App {
@@ -152,11 +165,14 @@ struct App {
     close_hint: Cell<Option<(bool, Instant)>>,
     /// Best-effort StatusNotifier tray service, when enabled and available.
     tray: RefCell<Option<tray::TrayService>>,
+    tray_id: Cell<Option<u64>>,
+    tray_error: RefCell<Option<String>>,
     /// Best-effort XDG portal global-shortcuts service, when enabled.
     shortcuts: RefCell<Option<shortcuts::ShortcutsService>>,
+    shortcuts_id: Cell<Option<u64>>,
+    shortcuts_error: RefCell<Option<String>>,
     integration_tx: Sender<IntegrationEvent>,
     integration_rx: RefCell<Option<Receiver<IntegrationEvent>>>,
-    integration_error: RefCell<Option<String>>,
 }
 
 impl App {
@@ -247,8 +263,51 @@ impl App {
         self.measure_ui.borrow_mut().take();
     }
 
+    fn is_demo(&self) -> bool {
+        self.demo
+    }
+
     fn integration_error(&self) -> Option<String> {
-        self.integration_error.borrow().clone()
+        let mut messages = Vec::new();
+        if let Some(error) = self.tray_error.borrow().clone() {
+            messages.push(error);
+        }
+        if let Some(error) = self.shortcuts_error.borrow().clone() {
+            messages.push(error);
+        }
+        if messages.is_empty() {
+            None
+        } else {
+            Some(messages.join("\n"))
+        }
+    }
+
+    fn shutdown_services(&self) {
+        self.tray_id.set(None);
+        self.shortcuts_id.set(None);
+        self.tray.borrow_mut().take();
+        self.shortcuts.borrow_mut().take();
+        if let Some(ui) = self.measure_ui() {
+            ui.shutdown();
+        }
+    }
+
+    fn cancel_measurement_if_running(&self) {
+        if let Some(ui) = self.measure_ui() {
+            ui.cancel_running();
+        }
+    }
+
+    /// Quit immediately and cleanly, even when a modal dialog is open (a
+    /// regular window.close() would dismiss the dialog first instead of
+    /// closing Duet).
+    fn quit_now(&self) {
+        self.quitting.set(true);
+        self.shutdown_services();
+        self.disable_remote();
+        self.stop_mpv();
+        self.send(EngineCommand::Quit);
+        self.window.destroy();
     }
 
     fn toggle_session(&self) {
@@ -263,92 +322,121 @@ impl App {
         });
     }
 
-    fn set_tray_icon(&self, enabled: bool) {
+    /// Returns whether the requested state was applied synchronously. A
+    /// failed enable sends the observed `false` back to the worker so the
+    /// saved preference and switch agree.
+    fn set_tray_icon(&self, enabled: bool) -> bool {
         if self.demo {
             if enabled {
-                *self.integration_error.borrow_mut() =
+                *self.tray_error.borrow_mut() =
                     Some("Desktop integration is disabled in demo mode.".to_string());
                 self.send(EngineCommand::SetTrayIcon { enabled: false });
+                return false;
             }
-            return;
+            return true;
         }
         if !enabled {
+            self.tray_id.set(None);
             self.tray.borrow_mut().take();
-            self.integration_error.borrow_mut().take();
+            self.tray_error.borrow_mut().take();
             self.send(EngineCommand::SetTrayIcon { enabled: false });
-            return;
+            return true;
         }
         if self.tray.borrow().is_some() {
-            return;
+            return true;
         }
         match tray::TrayService::start(self.integration_tx.clone()) {
             Ok(service) => {
+                self.tray_id.set(Some(service.id()));
                 *self.tray.borrow_mut() = Some(service);
-                self.integration_error.borrow_mut().take();
+                self.tray_error.borrow_mut().take();
                 self.send(EngineCommand::SetTrayIcon { enabled: true });
+                true
             }
             Err(err) => {
-                *self.integration_error.borrow_mut() = Some(format!(
+                self.tray_id.set(None);
+                *self.tray_error.borrow_mut() = Some(format!(
                     "Tray icon is not available on this desktop: {err:#}"
                 ));
                 self.send(EngineCommand::SetTrayIcon { enabled: false });
+                false
             }
         }
     }
 
-    fn set_global_shortcuts(&self, enabled: bool) {
+    fn set_global_shortcuts(&self, enabled: bool) -> bool {
         if self.demo {
             if enabled {
-                *self.integration_error.borrow_mut() =
+                *self.shortcuts_error.borrow_mut() =
                     Some("Desktop integration is disabled in demo mode.".to_string());
                 self.send(EngineCommand::SetGlobalShortcuts { enabled: false });
+                return false;
             }
-            return;
+            return true;
         }
         if !enabled {
+            self.shortcuts_id.set(None);
             self.shortcuts.borrow_mut().take();
-            self.integration_error.borrow_mut().take();
+            self.shortcuts_error.borrow_mut().take();
             self.send(EngineCommand::SetGlobalShortcuts { enabled: false });
-            return;
+            return true;
         }
         if self.shortcuts.borrow().is_some() {
-            return;
+            return true;
         }
-        self.integration_error.borrow_mut().take();
+        self.shortcuts_error.borrow_mut().take();
         match shortcuts::ShortcutsService::start(self.integration_tx.clone()) {
             Ok(service) => {
+                self.shortcuts_id.set(Some(service.id()));
                 *self.shortcuts.borrow_mut() = Some(service);
                 self.send(EngineCommand::SetGlobalShortcuts { enabled: true });
+                true
             }
             Err(err) => {
-                *self.integration_error.borrow_mut() =
+                self.shortcuts_id.set(None);
+                *self.shortcuts_error.borrow_mut() =
                     Some(format!("Global shortcuts are not available: {err:#}"));
                 self.send(EngineCommand::SetGlobalShortcuts { enabled: false });
+                false
             }
         }
     }
 
     fn handle_integration_event(&self, event: IntegrationEvent) {
-        match event {
-            IntegrationEvent::TrayShow => self.window.present(),
-            IntegrationEvent::TrayToggleSession => self.toggle_session(),
-            IntegrationEvent::TrayQuit => {
-                self.quitting.set(true);
-                self.window.close();
-            }
-            IntegrationEvent::ShortcutPressed(id) => match id.as_str() {
-                "toggle-session" => self.toggle_session(),
-                "test-tone" => self.send(EngineCommand::PlayTestTone),
-                _ => {}
-            },
-            IntegrationEvent::ShortcutsBound => {
-                if self.shortcuts.borrow().is_some() {
-                    self.integration_error.borrow_mut().take();
+        match event.kind {
+            IntegrationEventKind::TrayShow => {
+                if self.tray_id.get() == Some(event.service) {
+                    self.window.present();
                 }
             }
-            IntegrationEvent::ShortcutsError(message) => {
-                if self.shortcuts.borrow().is_some() {
-                    *self.integration_error.borrow_mut() = Some(message);
+            IntegrationEventKind::TrayToggleSession => {
+                if self.tray_id.get() == Some(event.service) {
+                    self.toggle_session();
+                }
+            }
+            IntegrationEventKind::TrayQuit => {
+                if self.tray_id.get() == Some(event.service) {
+                    self.quit_now();
+                }
+            }
+            IntegrationEventKind::ShortcutPressed(id) => {
+                if self.shortcuts_id.get() == Some(event.service) {
+                    match id.as_str() {
+                        "toggle-session" => self.toggle_session(),
+                        "test-tone" => self.send(EngineCommand::PlayTestTone),
+                        _ => {}
+                    }
+                }
+            }
+            IntegrationEventKind::ShortcutsBound => {
+                if self.shortcuts_id.get() == Some(event.service) {
+                    self.shortcuts_error.borrow_mut().take();
+                }
+            }
+            IntegrationEventKind::ShortcutsError(message) => {
+                if self.shortcuts_id.get() == Some(event.service) {
+                    *self.shortcuts_error.borrow_mut() = Some(message);
+                    self.shortcuts_id.set(None);
                     self.shortcuts.borrow_mut().take();
                     self.send(EngineCommand::SetGlobalShortcuts { enabled: false });
                 }
@@ -1652,6 +1740,7 @@ fn show_remote_dialog(app: &Rc<App>) {
     close_button.add_css_class("circular");
     close_button.set_valign(gtk::Align::Center);
     close_button.set_tooltip_text(Some("Close"));
+    close_button.update_property(&[gtk::accessible::Property::Label("Close phone remote")]);
     {
         let dialog_for_close = dialog.clone();
         close_button.connect_clicked(move |_| {
@@ -1798,13 +1887,18 @@ fn build_app(
     let profile = &initial.profile;
     let hands_off = initial.config.hands_off;
     let (integration_tx, integration_rx) = std::sync::mpsc::channel::<IntegrationEvent>();
-    let mut startup_integration_error = None;
+    let mut startup_tray_error = None;
+    let mut startup_shortcuts_error = None;
     let mut startup_reverts = Vec::new();
-    let tray_service = if hands_off.tray_icon {
+    let mut tray_id = None;
+    let tray_service = if !demo && hands_off.tray_icon {
         match tray::TrayService::start(integration_tx.clone()) {
-            Ok(service) => Some(service),
+            Ok(service) => {
+                tray_id = Some(service.id());
+                Some(service)
+            }
             Err(err) => {
-                startup_integration_error = Some(format!(
+                startup_tray_error = Some(format!(
                     "Tray icon is not available on this desktop: {err:#}"
                 ));
                 startup_reverts.push(EngineCommand::SetTrayIcon { enabled: false });
@@ -1814,14 +1908,16 @@ fn build_app(
     } else {
         None
     };
-    let shortcuts_service = if hands_off.global_shortcuts {
+    let mut shortcuts_id = None;
+    let shortcuts_service = if !demo && hands_off.global_shortcuts {
         match shortcuts::ShortcutsService::start(integration_tx.clone()) {
-            Ok(service) => Some(service),
+            Ok(service) => {
+                shortcuts_id = Some(service.id());
+                Some(service)
+            }
             Err(err) => {
-                if startup_integration_error.is_none() {
-                    startup_integration_error =
-                        Some(format!("Global shortcuts are not available: {err:#}"));
-                }
+                startup_shortcuts_error =
+                    Some(format!("Global shortcuts are not available: {err:#}"));
                 startup_reverts.push(EngineCommand::SetGlobalShortcuts { enabled: false });
                 None
             }
@@ -2105,10 +2201,13 @@ fn build_app(
         demo,
         close_hint: Cell::new(None),
         tray: RefCell::new(tray_service),
+        tray_id: Cell::new(tray_id),
+        tray_error: RefCell::new(startup_tray_error),
         shortcuts: RefCell::new(shortcuts_service),
+        shortcuts_id: Cell::new(shortcuts_id),
+        shortcuts_error: RefCell::new(startup_shortcuts_error),
         integration_tx,
         integration_rx: RefCell::new(Some(integration_rx)),
-        integration_error: RefCell::new(startup_integration_error),
     });
     for command in startup_reverts {
         let _ = app.cmd_tx.send(command);
@@ -2330,8 +2429,7 @@ fn build_app(
         let popover = menu_popover.clone();
         item_quit.connect_clicked(move |_| {
             popover.popdown();
-            app.quitting.set(true);
-            app.window.close();
+            app.quit_now();
         });
     }
 
@@ -2341,15 +2439,18 @@ fn build_app(
         let window = app.window.clone();
         window.connect_close_request(move |_| {
             if app.quitting.get() {
+                app.shutdown_services();
                 app.disable_remote();
                 app.stop_mpv();
                 app.send(EngineCommand::Quit);
                 return glib::Propagation::Proceed;
             }
             if app.close_to_background_preference() {
+                app.cancel_measurement_if_running();
                 app.window.set_visible(false);
                 glib::Propagation::Stop
             } else {
+                app.shutdown_services();
                 app.disable_remote();
                 app.stop_mpv();
                 app.send(EngineCommand::Quit);
@@ -2568,8 +2669,7 @@ fn present_window(
             if let Err(err) = save_window_png(&app.window, &path) {
                 eprintln!("could not save screenshot to {}: {err:#}", path.display());
             }
-            app.quitting.set(true);
-            app.window.close();
+            app.quit_now();
             glib::ControlFlow::Break
         });
     }
@@ -2768,7 +2868,7 @@ fn run_inner(
         let _ = glib::timeout_add_local(Duration::from_millis(200), move || {
             if flag.load(std::sync::atomic::Ordering::SeqCst) {
                 if let Some(app) = app_handle.borrow().as_ref().and_then(Weak::upgrade) {
-                    app.stop_mpv();
+                    app.quit_now();
                 }
                 app.quit();
             }

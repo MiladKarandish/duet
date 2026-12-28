@@ -19,8 +19,9 @@ rm -rf "$DIST"
 mkdir -p "$DIST"
 
 STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE" "$DEBROOT"' EXIT
 DEBROOT="$(mktemp -d)"
+chmod 755 "$STAGE" "$DEBROOT"
+trap 'rm -rf "$STAGE" "$DEBROOT"' EXIT
 
 install -Dm755 target/release/duet "$STAGE/usr/bin/duet"
 install -Dm644 "data/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.desktop"
@@ -29,6 +30,18 @@ install -Dm644 "data/$APP_ID.metainfo.xml" "$STAGE/usr/share/metainfo/$APP_ID.me
 install -Dm644 README.md "$STAGE/usr/share/doc/duet/README.md"
 install -Dm644 PLAN.md "$STAGE/usr/share/doc/duet/PLAN.md"
 install -Dm644 LICENSE "$STAGE/usr/share/doc/duet/LICENSE"
+install -Dm644 /dev/null "$STAGE/usr/share/doc/duet/copyright"
+{
+  echo "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/"
+  echo "Upstream-Name: Duet"
+  echo "Upstream-Contact: Milad Karandish <miladkaarandish@gmail.com>"
+  echo "Source: https://github.com/MiladKarandish/duet"
+  echo
+  echo "Files: *"
+  echo "Copyright: 2026 Milad Karandish"
+  echo "License: MIT"
+  sed 's/^/ /' LICENSE
+} > "$STAGE/usr/share/doc/duet/copyright"
 
 tar -C "$STAGE" -czf "$DIST/duet_${VERSION}_${ARCH}.tar.gz" .
 
@@ -42,7 +55,8 @@ Priority: optional
 Architecture: ${ARCH}
 Maintainer: Milad Karandish <miladkaarandish@gmail.com>
 Depends: libgtk-4-1 (>= 4.12), libadwaita-1-0 (>= 1.5), pipewire, pipewire-pulse, wireplumber, pulseaudio-utils
-Recommends: mpv | vlc
+Recommends: mpv
+Suggests: vlc
 Description: Movie nights for two or up to four on Linux, built on PipeWire.
  Shared headphone audio with up to four listeners, independent volumes,
  per-listener sync delay, flash-&-click and measured microphone latency
