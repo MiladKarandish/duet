@@ -167,18 +167,13 @@ pub(super) fn show_measure_dialog(app: &Rc<App>) {
 
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let measure_button = gtk::Button::with_label("Measure");
-    measure_button.add_css_class("pill");
-    measure_button.add_css_class("duet-secondary");
     measure_button.add_css_class("suggested-action");
     measure_button.set_tooltip_text(Some(
         "Play a chirp through each headphone and record it with the selected input",
     ));
     let cancel_button = gtk::Button::with_label("Cancel measurement");
-    cancel_button.add_css_class("pill");
-    cancel_button.add_css_class("duet-secondary");
     cancel_button.set_visible(false);
     let apply_button = gtk::Button::with_label("Apply delays");
-    apply_button.add_css_class("pill");
     apply_button.add_css_class("suggested-action");
     apply_button.set_sensitive(false);
     apply_button.set_tooltip_text(Some(
